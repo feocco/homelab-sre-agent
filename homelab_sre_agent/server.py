@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 from .config import Config
 from .dashboard import render_family_from_state, render_index_from_state
+from .metadata import CatalogUnavailableError
 from .service import IncidentPayloadError, SREService
 
 LOGGER = logging.getLogger("homelab-sre-agent.server")
@@ -43,6 +44,14 @@ class SREServer:
             def do_GET(self) -> None:
                 parsed = urlsplit(self.path)
                 if parsed.path == "/health":
+                    problem = service.catalog_health()
+                    if problem is not None:
+                        write_json(
+                            self,
+                            HTTPStatus.SERVICE_UNAVAILABLE,
+                            {"ok": False, "dry_run": config.dry_run, "error": "service metadata unavailable"},
+                        )
+                        return
                     write_json(self, HTTPStatus.OK, {"ok": True, "dry_run": config.dry_run})
                     return
                 if parsed.path == "/docs":
@@ -79,6 +88,10 @@ class SREServer:
                     result = service.handle_incident(payload)
                 except (RequestBodyError, IncidentPayloadError) as exc:
                     write_json(self, HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(exc)})
+                    return
+                except CatalogUnavailableError:
+                    LOGGER.exception("Incident not routed: service metadata unavailable")
+                    write_json(self, HTTPStatus.SERVICE_UNAVAILABLE, {"error": "service metadata unavailable"})
                     return
                 except Exception:
                     LOGGER.exception("Incident handling failed")

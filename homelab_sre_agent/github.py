@@ -14,6 +14,12 @@ from urllib.request import Request, urlopen
 from .config import Config
 
 
+class GitHubAPIError(RuntimeError):
+    def __init__(self, status: int, details: str) -> None:
+        super().__init__(f"GitHub API request failed: {status} {details}")
+        self.status = status
+
+
 @dataclass(frozen=True)
 class IssueResult:
     repo: str
@@ -362,7 +368,7 @@ class GitHubClient:
             if not_found_ok and exc.code == 404:
                 return None
             details = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"GitHub API request failed: {exc.code} {details}") from exc
+            raise GitHubAPIError(exc.code, details) from exc
         if response.status == 204:
             return {}
         if not expect_json or not data:
