@@ -8,10 +8,12 @@ from html import escape
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
+from . import worker_api
 from .config import Config
 from .dashboard import render_family_from_state, render_index_from_state
+from .lifecycle import TransitionError
 from .metadata import CatalogUnavailableError
 from .service import IncidentPayloadError, SREService
 
@@ -60,12 +62,17 @@ class SREServer:
                 if parsed.path == "/openapi.json":
                     write_json(self, HTTPStatus.OK, openapi_document())
                     return
+                if parsed.path.startswith("/v1/worker/"):
+                    handle_worker(self, "GET", parsed.path, parsed.query)
+                    return
                 if parsed.path == "/incidents":
-                    write_html(self, HTTPStatus.OK, render_index_from_state(service.state, parsed.query))
+                    write_html(
+                        self, HTTPStatus.OK, render_index_from_state(service.state, service.lifecycle, parsed.query)
+                    )
                     return
                 if parsed.path == "/incidents/family":
                     try:
-                        body = render_family_from_state(service.state, service.github, parsed.query)
+                        body = render_family_from_state(service.state, service.lifecycle, parsed.query)
                     except ValueError as exc:
                         write_html(self, HTTPStatus.BAD_REQUEST, error_page("Bad request", str(exc)))
                         return
@@ -77,6 +84,9 @@ class SREServer:
                 write_json(self, HTTPStatus.NOT_FOUND, {"error": "not found"})
 
             def do_POST(self) -> None:
+                if urlsplit(self.path).path.startswith("/v1/worker/"):
+                    handle_worker(self, "POST", urlsplit(self.path).path, "")
+                    return
                 if urlsplit(self.path).path != "/v1/incidents":
                     write_json(self, HTTPStatus.NOT_FOUND, {"error": "not found"})
                     return
@@ -101,6 +111,38 @@ class SREServer:
 
             def log_message(self, format: str, *args: Any) -> None:
                 LOGGER.debug(format, *args)
+
+        def handle_worker(handler: BaseHTTPRequestHandler, method: str, path: str, query: str) -> None:
+            if not config.worker_token:
+                write_json(
+                    handler, HTTPStatus.SERVICE_UNAVAILABLE, {"error": "worker API disabled: SRE_WORKER_TOKEN unset"}
+                )
+                return
+            if not authorized(handler.headers.get("Authorization"), config.worker_token):
+                write_json(handler, HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+                return
+            parts = [unquote(item) for item in path.split("/")[3:] if item]
+            params = parse_qs(query)
+            try:
+                if method == "GET" and parts == ["incidents"]:
+                    limit = int((params.get("limit") or ["200"])[0])
+                    state = (params.get("state") or ["queue"])[0]
+                    write_json(handler, HTTPStatus.OK, worker_api.list_incidents(service, states=state, limit=limit))
+                    return
+                if method == "GET" and len(parts) == 3 and parts[0] == "incidents":
+                    write_json(handler, HTTPStatus.OK, worker_api.incident_detail(service, parts[1], parts[2]))
+                    return
+                if method == "POST" and len(parts) == 4 and parts[0] == "incidents" and parts[3] == "transitions":
+                    body = read_json_body(handler)
+                    write_json(handler, HTTPStatus.OK, worker_api.record_transition(service, parts[1], parts[2], body))
+                    return
+            except worker_api.NotFound as exc:
+                write_json(handler, HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                return
+            except (TransitionError, RequestBodyError, ValueError) as exc:
+                write_json(handler, HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(exc)})
+                return
+            write_json(handler, HTTPStatus.NOT_FOUND, {"error": "not found"})
 
         return Handler
 
@@ -229,7 +271,7 @@ def docs_page(config: Config) -> str:
 
   <section class="endpoint">
     <div><span class="method">GET</span><code>/incidents</code></div>
-    <p>Read-only HTML dashboard over local state, issue links, approval tokens, and dispatch history.</p>
+    <p>Read-only triage list: state, cleaned title, count, last seen, decision, links and time in state. Closed and stale families sit behind the view filter. <code>/incidents/family</code> shows one family's audit trail.</p>
   </section>
 
   <section class="endpoint">
@@ -350,7 +392,7 @@ def openapi_document() -> dict[str, Any]:
             "/incidents": {
                 "get": {
                     "summary": "Incident dashboard",
-                    "description": "Read-only HTML dashboard for recent incident families, issue state, and dispatch history.",
+                    "description": "Read-only HTML triage list over the incident lifecycle and its audit trail.",
                     "responses": {
                         "200": {
                             "description": "Dashboard HTML.",

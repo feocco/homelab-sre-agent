@@ -1,634 +1,298 @@
+"""Read-only triage view over the incident lifecycle.
+
+`/incidents` is one list: state, service, cleaned title, count, last seen,
+the triage decision and its reason, links, and time in state. Closed and
+stale families sit behind a filter. `/incidents/family` shows the audit
+trail for one family.
+"""
+
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from html import escape
-from typing import Protocol
+from typing import Any
 from urllib.parse import parse_qs, urlencode
 
-from .github import GitHubIssueDetails, GitHubPullRequest
-from .state import DashboardFamilyDetail, DashboardFamilySummary, StateStore, parse_dt, utc_now
+from .lifecycle import CLOSED, STATES, Lifecycle, LifecycleStore, Transition
+from .state import DashboardFamilySummary, StateStore, parse_dt, utc_now
 
-
-class GitHubDashboardClient(Protocol):
-    def get_issue_details(self, *, repo: str, issue_number: int) -> GitHubIssueDetails | None: ...
-
-    def find_pull_request_by_branch(
-        self,
-        *,
-        repo: str,
-        branch: str,
-        state: str = "all",
-    ) -> GitHubPullRequest | None: ...
+STALE_DAYS = 30
+VIEWS = ("open", "stale", "closed", "all")
 
 
 @dataclass(frozen=True)
-class DashboardFilters:
-    family_type: str
-    service_name: str | None
-    window: str
-    limit: int
+class Row:
+    lifecycle: Lifecycle
+    summary: DashboardFamilySummary | None
 
     @property
-    def since(self):
-        now = utc_now()
-        if self.window == "1d":
-            return now.replace(microsecond=0) - window_delta(days=1)
-        if self.window == "7d":
-            return now.replace(microsecond=0) - window_delta(days=7)
-        if self.window == "14d":
-            return now.replace(microsecond=0) - window_delta(days=14)
-        if self.window == "30d":
-            return now.replace(microsecond=0) - window_delta(days=30)
-        return None
+    def last_seen(self) -> datetime | None:
+        return parse_dt(self.summary.last_seen_at) if self.summary else None
+
+    def stale(self, now: datetime) -> bool:
+        seen = self.last_seen
+        return seen is not None and now - seen > timedelta(days=STALE_DAYS)
 
 
 @dataclass(frozen=True)
-class DashboardEnrichment:
-    issue: GitHubIssueDetails | None
-    pull_requests: tuple[GitHubPullRequest, ...]
-    expected_branches: tuple[str, ...]
-    error: str | None
+class Filters:
+    view: str
+    state: str | None
+    service: str | None
 
 
-def window_delta(*, days: int):
-    from datetime import timedelta
-
-    return timedelta(days=days)
-
-
-def render_index_from_state(state: StateStore, query: str) -> str:
-    filters = filters_from_query(query)
-    families = state.list_dashboard_families(
-        family_type=filters.family_type,
-        service_name=filters.service_name,
-        since=filters.since,
-        limit=filters.limit,
+def filters_from_query(query: str) -> Filters:
+    params = parse_qs(query)
+    view = first(params, "view", "open").lower()
+    state = first(params, "state", "").lower() or None
+    service = first(params, "service", "").strip() or None
+    return Filters(
+        view=view if view in VIEWS else "open",
+        state=state if state in STATES else None,
+        service=service,
     )
-    return render_index(families, filters)
+
+
+def load_rows(state: StateStore, lifecycle: LifecycleStore) -> list[Row]:
+    summaries = {
+        (item.family_type, item.fingerprint): item
+        for item in state.list_dashboard_families(family_type="all", limit=5000)
+    }
+    return [Row(item, summaries.get((item.family_type, item.fingerprint))) for item in lifecycle.list(limit=5000)]
+
+
+def select(rows: list[Row], filters: Filters, now: datetime) -> list[Row]:
+    chosen = []
+    for row in rows:
+        closed = row.lifecycle.state == CLOSED
+        stale = row.stale(now)
+        if filters.view == "open" and (closed or stale):
+            continue
+        if filters.view == "stale" and (closed or not stale):
+            continue
+        if filters.view == "closed" and not closed:
+            continue
+        if filters.state and row.lifecycle.state != filters.state:
+            continue
+        if filters.service and row.lifecycle.service_name != filters.service:
+            continue
+        chosen.append(row)
+    chosen.sort(key=lambda row: row.summary.last_seen_at if row.summary else "", reverse=True)
+    return chosen
+
+
+def render_index_from_state(
+    state: StateStore, lifecycle: LifecycleStore, query: str, now: datetime | None = None
+) -> str:
+    now = now or utc_now()
+    filters = filters_from_query(query)
+    rows = load_rows(state, lifecycle)
+    counts = {view: len(select(rows, Filters(view, None, filters.service), now)) for view in VIEWS}
+    chosen = select(rows, filters, now)
+    by_state = {name: sum(1 for row in rows if row.lifecycle.state == name and not row.stale(now)) for name in STATES}
+    body = [
+        "<header><h1>Incidents</h1><a class='muted' href='/health'>health</a></header>",
+        "<nav class='views'>",
+        *[
+            f"<a class='{'on' if view == filters.view else ''}' href='/incidents?{urlencode(query_for(filters, view=view))}'>"
+            f"{view} <b>{counts[view]}</b></a>"
+            for view in VIEWS
+        ],
+        "</nav>",
+        "<p class='muted states'>"
+        + " · ".join(f"{name} {by_state[name]}" for name in STATES if name != CLOSED)
+        + f" · stale means no sighting in {STALE_DAYS} days</p>",
+        "<table><thead><tr><th>state</th><th>service</th><th>incident</th><th>count</th><th>last seen</th>"
+        "<th>decision</th><th>links</th><th>in state</th></tr></thead><tbody>",
+    ]
+    if not chosen:
+        body.append("<tr><td colspan='8' class='empty'>Nothing here.</td></tr>")
+    for row in chosen:
+        body.append(render_row(row, now))
+    body.append("</tbody></table>")
+    return page("Incidents", "\n".join(body))
+
+
+def render_row(row: Row, now: datetime) -> str:
+    item = row.lifecycle
+    href = "/incidents/family?" + urlencode({"type": item.family_type, "fingerprint": item.fingerprint})
+    stale = " <span class='tag'>stale</span>" if row.stale(now) and item.state != CLOSED else ""
+    kind = " <span class='tag'>dependency</span>" if item.family_type == "operational" else ""
+    return (
+        "<tr>"
+        f"<td><span class='state s-{esc(item.state)}'>{esc(item.state)}</span>{stale}</td>"
+        f"<td>{esc(item.service_name)}</td>"
+        f"<td><a href='{esc(href)}'>{esc(item.title)}</a>{kind}</td>"
+        f"<td class='num'>{row.summary.count if row.summary else ''}</td>"
+        f"<td>{esc(ago(row.last_seen, now))}</td>"
+        f"<td>{render_decision(item)}</td>"
+        f"<td>{render_links(item.links)}</td>"
+        f"<td>{esc(ago(parse_dt(item.state_changed_at), now))}</td>"
+        "</tr>"
+    )
+
+
+def render_decision(item: Lifecycle) -> str:
+    if not item.decision and not item.reason:
+        return "<span class='muted'>untriaged</span>"
+    label = f"<b>{esc(item.decision)}</b> " if item.decision else ""
+    return label + f"<span class='muted'>{esc(truncate(item.reason or '', 90))}</span>"
+
+
+def render_links(links: dict[str, Any]) -> str:
+    parts = []
+    for key, label in (
+        ("issue_url", "issue"),
+        ("pr_url", "PR"),
+        ("suppression_url", "suppression"),
+        ("deploy_run_url", "deploy"),
+        ("eval_case_url", "eval case"),
+    ):
+        value = links.get(key)
+        if isinstance(value, str) and value.startswith("https://"):
+            parts.append(f"<a href='{esc(value)}'>{label}</a>")
+    return " · ".join(parts)
 
 
 def render_family_from_state(
-    state: StateStore,
-    github: GitHubDashboardClient,
-    query: str,
+    state: StateStore, lifecycle: LifecycleStore, query: str, now: datetime | None = None
 ) -> str | None:
+    now = now or utc_now()
     params = parse_qs(query)
     family_type = first(params, "type", "")
     fingerprint = first(params, "fingerprint", "")
     if not family_type or not fingerprint:
         raise ValueError("type and fingerprint are required")
-    detail = state.get_dashboard_family(family_type=family_type, fingerprint=fingerprint)
-    if detail is None:
+    item = lifecycle.get(family_type, fingerprint)
+    if item is None:
         return None
-    return render_family_detail(detail, enrich_family(detail, github))
-
-
-def filters_from_query(query: str) -> DashboardFilters:
-    params = parse_qs(query)
-    family_type = first(params, "type", "all").strip().lower()
-    if family_type not in {"all", "incident", "operational"}:
-        family_type = "all"
-    service_name = first(params, "service", "").strip() or None
-    window = first(params, "window", "all").strip().lower()
-    if window not in {"all", "1d", "7d", "14d", "30d"}:
-        window = "all"
-    try:
-        limit = int(first(params, "limit", "100"))
-    except ValueError:
-        limit = 100
-    limit = max(1, min(limit, 500))
-    return DashboardFilters(family_type=family_type, service_name=service_name, window=window, limit=limit)
-
-
-def render_index(families: list[DashboardFamilySummary], filters: DashboardFilters) -> str:
-    incident_count = sum(1 for item in families if item.family_type == "incident")
-    operational_count = sum(1 for item in families if item.family_type == "operational")
-    observation_count = sum(item.count for item in families)
+    detail = state.get_dashboard_family(family_type=family_type, fingerprint=fingerprint, now=now)
+    trail = lifecycle.transitions(family_type, fingerprint)
+    summary = detail.summary if detail else None
     body = [
-        "<header>",
-        "<h1>SRE Incidents</h1>",
-        '<a class="health" href="/health">health</a>',
-        "</header>",
-        '<section class="summary">',
-        summary_card("families", str(len(families))),
-        summary_card("incident", str(incident_count)),
-        summary_card("operational", str(operational_count)),
-        summary_card("observations", str(observation_count)),
-        "</section>",
-        render_filters(filters),
-        '<table class="families">',
-        "<thead><tr>"
-        "<th>type</th><th>family</th><th>service</th><th>count</th><th>first seen</th><th>last seen</th>"
-        "<th>issue/work item</th><th>dispatch</th><th>latest example</th>"
-        "</tr></thead>",
-        "<tbody>",
-    ]
-    if not families:
-        body.append('<tr><td colspan="9" class="empty">No families match the selected filters.</td></tr>')
-    for family in families:
-        body.append(render_family_row(family))
-    body.extend(["</tbody>", "</table>"])
-    return page("SRE Incidents", "\n".join(body))
-
-
-def render_family_detail(detail: DashboardFamilyDetail, enrichment: DashboardEnrichment) -> str:
-    family = detail.summary
-    title = family_name(family)
-    body = [
-        "<header>",
-        "<div>",
-        f"<h1>{esc(title)}</h1>",
-        f'<p class="subhead">{service_filter_link(family.service_name)}</p>',
-        "</div>",
-        '<a class="health" href="/incidents">incidents</a>',
-        "</header>",
-        '<section class="summary">',
-        summary_card("type", family.family_type),
-        summary_card("service", family.service_name),
-        summary_card("count", str(family.count)),
-        summary_card("first seen", family.first_seen_at),
-        summary_card("last seen", family.last_seen_at),
-        "</section>",
-        '<section class="panel">',
-        "<h2>Family</h2>",
+        "<header><h1>Incident</h1><a class='muted' href='/incidents'>all incidents</a></header>",
+        "<section class='panel'>",
+        f"<h2>{esc(item.title)}</h2>",
         "<dl>",
-        f"<dt>state key</dt><dd><code>{esc(family.fingerprint)}</code></dd>",
-        f"<dt>severity</dt><dd>{esc(family.severity or 'n/a')}</dd>",
-        f"<dt>dependency</dt><dd>{esc(family.dependency or 'n/a')}</dd>",
-        f"<dt>reason</dt><dd>{esc(family.reason or 'n/a')}</dd>",
-        f"<dt>24h / 7d / 14d</dt><dd>{window_counts(family)}</dd>",
-        f"<dt>source fingerprints</dt><dd>{esc(str(family.source_fingerprint_count or 'n/a'))}</dd>",
-        "</dl>",
-        "</section>",
-        render_work_item(family, enrichment),
-        render_dispatches(detail, enrichment),
-        render_approvals(detail),
-        render_observations(detail),
+        f"<dt>state</dt><dd><span class='state s-{esc(item.state)}'>{esc(item.state)}</span> for {esc(ago(parse_dt(item.state_changed_at), now))}</dd>",
+        f"<dt>service</dt><dd>{esc(item.service_name)}{' (dependency failure)' if family_type == 'operational' else ''}</dd>",
+        f"<dt>decision</dt><dd>{render_decision(item)}</dd>",
+        f"<dt>seen</dt><dd>{summary.count if summary else 0} times, first {esc(short(summary.first_seen_at if summary else None))}, last {esc(short(summary.last_seen_at if summary else None))}</dd>",
+        f"<dt>links</dt><dd>{render_links(item.links) or '<span class=muted>none</span>'}</dd>",
+        f"<dt>fingerprint</dt><dd><code>{esc(item.fingerprint)}</code></dd>",
+        "</dl></section>",
+        "<section class='panel'><h2>Audit trail</h2><ol class='trail'>",
+        *[render_transition(entry) for entry in trail],
+        "</ol></section>",
     ]
-    return page(f"{title} SRE Family", "\n".join(body))
-
-
-def enrich_family(detail: DashboardFamilyDetail, github: GitHubDashboardClient) -> DashboardEnrichment:
-    family = detail.summary
-    if family.family_type != "incident" or family.issue_number is None:
-        return DashboardEnrichment(issue=None, pull_requests=(), expected_branches=(), error=None)
-
-    issue = None
-    pull_requests: list[GitHubPullRequest] = []
-    expected_branches: list[str] = []
-    try:
-        issue = github.get_issue_details(repo=family.issue_repo, issue_number=family.issue_number)
-        for dispatch in detail.dispatches:
-            branch = expected_dispatch_branch(issue_number=family.issue_number, fingerprint=family.fingerprint)
-            expected_branches.append(f"{dispatch.source_repo}:{branch}")
-            pull_request = github.find_pull_request_by_branch(repo=dispatch.source_repo, branch=branch, state="all")
-            if pull_request is not None:
-                pull_requests.append(pull_request)
-    except Exception as exc:
-        return DashboardEnrichment(
-            issue=issue,
-            pull_requests=tuple(pull_requests),
-            expected_branches=tuple(expected_branches),
-            error=str(exc),
+    if detail is not None and detail.observations:
+        body.append(
+            "<section class='panel'><h2>Recent sightings</h2><table><thead><tr><th>when</th><th>line</th></tr></thead><tbody>"
         )
-    return DashboardEnrichment(
-        issue=issue,
-        pull_requests=tuple(pull_requests),
-        expected_branches=tuple(expected_branches),
-        error=None,
-    )
-
-
-def expected_dispatch_branch(*, issue_number: int, fingerprint: str) -> str:
-    digest = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()[:16]
-    return f"codex/sre-{issue_number}-{digest}"
-
-
-def render_family_row(family: DashboardFamilySummary) -> str:
-    url = "/incidents/family?" + urlencode({"type": family.family_type, "fingerprint": family.fingerprint})
-    return (
-        "<tr>"
-        f'<td><span class="badge {esc(family.family_type)}">{esc(family.family_type)}</span></td>'
-        f'<td><a class="family-link" href="{esc(url)}">{esc(family_name(family))}</a></td>'
-        f"<td>{service_filter_link(family.service_name)}</td>"
-        f"<td>{render_count(family)}</td>"
-        f"<td>{esc(short_time(family.first_seen_at))}</td>"
-        f"<td>{esc(short_time(family.last_seen_at))}</td>"
-        f"<td>{render_issue_link(family)}</td>"
-        f"<td>{render_dispatch_status(family)}</td>"
-        f"<td><code>{esc(truncate(family.latest_line, 180))}</code></td>"
-        "</tr>"
-    )
-
-
-def family_name(family: DashboardFamilySummary) -> str:
-    if family.family_type == "operational":
-        if family.dependency:
-            return f"{family.dependency} operational dependency"
-        return "Operational dependency"
-    line = compact_line(family.latest_line)
-    if line:
-        return truncate(line, 96)
-    if family.issue_number is not None:
-        return f"Issue #{family.issue_number}"
-    return f"{family.service_name} incident family"
-
-
-def service_filter_link(service_name: str) -> str:
-    url = "/incidents?" + urlencode({"service": service_name})
-    return f'<a class="service-link" href="{esc(url)}">{esc(service_name)}</a>'
-
-
-def compact_line(value: str) -> str:
-    return " ".join(value.split())
-
-
-def render_filters(filters: DashboardFilters) -> str:
-    return (
-        '<form class="filters" method="get" action="/incidents">'
-        f'<label>type <select name="type">{options(("all", "incident", "operational"), filters.family_type)}</select></label>'
-        f'<label>window <select name="window">{options(("all", "1d", "7d", "14d", "30d"), filters.window)}</select></label>'
-        f'<label>service <input name="service" value="{esc(filters.service_name or "")}"></label>'
-        f'<label>limit <input name="limit" inputmode="numeric" value="{filters.limit}"></label>'
-        '<button type="submit">Apply</button>'
-        "</form>"
-    )
-
-
-def render_work_item(family: DashboardFamilySummary, enrichment: DashboardEnrichment) -> str:
-    rows = [
-        '<section class="panel">',
-        "<h2>Work Item</h2>",
-        "<dl>",
-        f"<dt>issue</dt><dd>{render_issue_link(family)}</dd>",
-    ]
-    if enrichment.issue is not None:
-        rows.extend(
-            [
-                f"<dt>issue state</dt><dd>{esc(enrichment.issue.state)}</dd>",
-                f"<dt>issue labels</dt><dd>{esc(', '.join(enrichment.issue.labels) or 'none')}</dd>",
-            ]
-        )
-    elif family.issue_number is not None:
-        rows.append("<dt>issue state</dt><dd>unknown</dd>")
-    if enrichment.error:
-        rows.append(f"<dt>GitHub enrichment</dt><dd>unavailable: {esc(enrichment.error)}</dd>")
-    rows.extend(["</dl>", "</section>"])
-    return "\n".join(rows)
-
-
-def render_dispatches(detail: DashboardFamilyDetail, enrichment: DashboardEnrichment) -> str:
-    rows = [
-        '<section class="panel">',
-        "<h2>Dispatches</h2>",
-        "<table><thead><tr><th>created</th><th>source repo</th><th>expected branch</th><th>PR</th></tr></thead><tbody>",
-    ]
-    if not detail.dispatches:
-        rows.append('<tr><td colspan="4" class="empty">No dispatches recorded.</td></tr>')
-    for dispatch in detail.dispatches:
-        branch = ""
-        if detail.summary.issue_number is not None:
-            branch = expected_dispatch_branch(
-                issue_number=detail.summary.issue_number, fingerprint=detail.summary.fingerprint
+        for obs in detail.observations[:15]:
+            body.append(
+                f"<tr><td>{esc(short(obs.observed_at))}</td><td><code>{esc(truncate(obs.representative_line, 300))}</code></td></tr>"
             )
-        pull_request = next((item for item in enrichment.pull_requests if item.repo == dispatch.source_repo), None)
-        rows.append(
-            "<tr>"
-            f"<td>{esc(short_time(dispatch.created_at))}</td>"
-            f"<td>{esc(dispatch.source_repo)}</td>"
-            f"<td><code>{esc(branch or 'n/a')}</code></td>"
-            f"<td>{render_pull_request(pull_request)}</td>"
-            "</tr>"
-        )
-    rows.extend(["</tbody></table>", "</section>"])
-    return "\n".join(rows)
+        body.append("</tbody></table></section>")
+    return page(item.title, "\n".join(body))
 
 
-def render_approvals(detail: DashboardFamilyDetail) -> str:
-    rows = [
-        '<section class="panel">',
-        "<h2>Approvals</h2>",
-        "<table><thead><tr><th>created</th><th>used</th><th>issue</th></tr></thead><tbody>",
-    ]
-    if not detail.approvals:
-        rows.append('<tr><td colspan="3" class="empty">No approval tokens recorded.</td></tr>')
-    for approval in detail.approvals:
-        rows.append(
-            "<tr>"
-            f"<td>{esc(short_time(approval.created_at))}</td>"
-            f"<td>{esc(short_time(approval.used_at) if approval.used_at else 'unused')}</td>"
-            f"<td>{link(approval.issue_url, f'{approval.issue_repo}#{approval.issue_number}')}</td>"
-            "</tr>"
-        )
-    rows.extend(["</tbody></table>", "</section>"])
-    return "\n".join(rows)
-
-
-def render_observations(detail: DashboardFamilyDetail) -> str:
-    rows = [
-        '<section class="panel">',
-        "<h2>Examples</h2>",
-        "<table><thead><tr><th>seen</th><th>severity</th><th>diagnostic</th><th>line</th></tr></thead><tbody>",
-    ]
-    if not detail.observations:
-        rows.append('<tr><td colspan="4" class="empty">No examples recorded.</td></tr>')
-    for observation in detail.observations:
-        rows.append(
-            "<tr>"
-            f"<td>{esc(short_time(observation.observed_at))}</td>"
-            f"<td>{esc(observation.severity)}</td>"
-            f"<td>{render_diagnostic(observation.diagnostic_reference)}</td>"
-            f"<td><code>{esc(observation.representative_line)}</code></td>"
-            "</tr>"
-        )
-    rows.extend(["</tbody></table>", "</section>"])
-    return "\n".join(rows)
-
-
-def render_count(family: DashboardFamilySummary) -> str:
-    if family.family_type == "incident":
-        return (
-            f"<strong>{family.count}</strong>"
-            f"<span>{family.last_24h_count or 0} / {family.last_7d_count or 0} / {family.last_14d_count or 0}</span>"
-        )
-    return f"<strong>{family.count}</strong><span>n/a</span>"
-
-
-def window_counts(family: DashboardFamilySummary) -> str:
-    if family.family_type != "incident":
-        return "n/a"
-    return esc(f"{family.last_24h_count or 0} / {family.last_7d_count or 0} / {family.last_14d_count or 0}")
-
-
-def render_issue_link(family: DashboardFamilySummary) -> str:
-    if family.issue_url and family.issue_number is not None:
-        return link(family.issue_url, f"{family.issue_repo}#{family.issue_number}")
-    if family.family_type == "operational":
-        return "operational"
-    return "none"
-
-
-def render_dispatch_status(family: DashboardFamilySummary) -> str:
-    if family.dispatch_count <= 0:
-        return "none"
-    latest = f", latest {short_time(family.last_dispatch_at)}" if family.last_dispatch_at else ""
-    return esc(f"{family.dispatch_count}{latest}")
-
-
-def render_pull_request(pull_request: GitHubPullRequest | None) -> str:
-    if pull_request is None:
-        return "unknown"
-    return link(pull_request.url, f"{pull_request.repo}#{pull_request.number} ({pull_request.state})")
-
-
-def render_diagnostic(reference: str) -> str:
-    if reference.startswith("http://") or reference.startswith("https://"):
-        return link(reference, "open")
-    return f"<code>{esc(reference or 'n/a')}</code>"
-
-
-def summary_card(label: str, value: str) -> str:
-    return f'<div class="card"><span>{esc(label)}</span><strong>{esc(value)}</strong></div>'
-
-
-def link(url: str, label: str) -> str:
-    return f'<a href="{esc(url)}" rel="noreferrer">{esc(label)}</a>'
-
-
-def options(values: tuple[str, ...], selected: str) -> str:
-    return "".join(
-        f'<option value="{esc(value)}"{" selected" if value == selected else ""}>{esc(value)}</option>'
-        for value in values
+def render_transition(entry: Transition) -> str:
+    arrow = f"{esc(entry.from_state or 'start')} → <b>{esc(entry.to_state)}</b>"
+    extra = []
+    if entry.decision:
+        extra.append(f"decision <b>{esc(entry.decision)}</b>")
+    if entry.outcome:
+        extra.append(f"outcome {esc(entry.outcome)}")
+    if entry.model:
+        extra.append(f"model {esc(entry.model)}")
+    links = render_links(entry.links)
+    actions = ", ".join(
+        esc(str(action.get("type", action)) if isinstance(action, dict) else str(action)) for action in entry.actions
+    )
+    return (
+        "<li>"
+        f"<div><span class='muted'>{esc(short(entry.at))} · {esc(entry.actor)}</span> {arrow}</div>"
+        f"<div>{esc(entry.reason)}</div>"
+        + (f"<div class='muted'>{' · '.join(extra)}</div>" if extra else "")
+        + (f"<div class='muted'>actions: {actions}</div>" if actions else "")
+        + (f"<div>{links}</div>" if links else "")
+        + "</li>"
     )
 
 
-def short_time(value: str | None) -> str:
-    if not value:
-        return "n/a"
+def query_for(filters: Filters, **changes: str) -> dict[str, str]:
+    values = {"view": filters.view}
+    if filters.service:
+        values["service"] = filters.service
+    values.update(changes)
+    return values
+
+
+def ago(value: datetime | None, now: datetime) -> str:
+    if value is None:
+        return ""
+    seconds = max(0, int((now - value).total_seconds()))
+    if seconds < 3600:
+        return f"{seconds // 60}m"
+    if seconds < 86400:
+        return f"{seconds // 3600}h"
+    return f"{seconds // 86400}d"
+
+
+def short(value: str | None) -> str:
     parsed = parse_dt(value)
-    if parsed is None:
-        return value
-    return parsed.strftime("%Y-%m-%d %H:%M UTC")
+    return parsed.strftime("%Y-%m-%d %H:%M UTC") if parsed else ""
 
 
 def truncate(value: str, limit: int) -> str:
-    if len(value) <= limit:
-        return value
-    return value[: limit - 3] + "..."
+    return value if len(value) <= limit else value[: limit - 1] + "…"
 
 
 def first(params: dict[str, list[str]], name: str, default: str) -> str:
     values = params.get(name)
-    if not values:
-        return default
-    return values[0]
+    return values[0] if values else default
 
 
-def esc(value: str) -> str:
-    return escape(value, quote=True)
+def esc(value: object) -> str:
+    return escape(str(value), quote=True)
 
 
 def page(title: str, body: str) -> str:
     return f"""<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{esc(title)}</title>
-  <style>
-    :root {{
-      color-scheme: light;
-      --bg: #f7f8fa;
-      --panel: #ffffff;
-      --text: #18212f;
-      --muted: #657083;
-      --line: #d8dee8;
-      --blue: #1f5fbf;
-      --green: #276749;
-      --amber: #8a5a00;
-    }}
-    body {{
-      margin: 0;
-      background: var(--bg);
-      color: var(--text);
-      font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    }}
-    header {{
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-      padding: 20px 24px 12px;
-    }}
-    h1, h2 {{
-      margin: 0;
-      letter-spacing: 0;
-    }}
-    h1 {{
-      font-size: 24px;
-    }}
-    h2 {{
-      font-size: 16px;
-      margin-bottom: 12px;
-    }}
-    a {{
-      color: var(--blue);
-      text-decoration: none;
-    }}
-    a:hover {{
-      text-decoration: underline;
-    }}
-    .family-link {{
-      font-weight: 600;
-    }}
-    .subhead {{
-      margin: 4px 0 0;
-      color: var(--muted);
-    }}
-    .health {{
-      color: var(--muted);
-    }}
-    .summary {{
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
-      gap: 10px;
-      padding: 0 24px 14px;
-    }}
-    .card, .panel, .filters {{
-      background: var(--panel);
-      border: 1px solid var(--line);
-      border-radius: 8px;
-    }}
-    .card {{
-      padding: 12px;
-    }}
-    .card span, td span {{
-      display: block;
-      color: var(--muted);
-      font-size: 12px;
-    }}
-    .card strong {{
-      display: block;
-      margin-top: 4px;
-      font-size: 20px;
-    }}
-    .filters {{
-      display: flex;
-      flex-wrap: wrap;
-      gap: 10px;
-      align-items: end;
-      margin: 0 24px 14px;
-      padding: 12px;
-    }}
-    label {{
-      display: grid;
-      gap: 4px;
-      color: var(--muted);
-      font-size: 12px;
-    }}
-    select, input, button {{
-      min-height: 34px;
-      border: 1px solid var(--line);
-      border-radius: 6px;
-      background: #ffffff;
-      color: var(--text);
-      font: inherit;
-      padding: 4px 8px;
-    }}
-    button {{
-      background: var(--text);
-      color: #ffffff;
-      cursor: pointer;
-    }}
-    table {{
-      width: calc(100% - 48px);
-      margin: 0 24px 20px;
-      border-collapse: collapse;
-      background: var(--panel);
-      border: 1px solid var(--line);
-      border-radius: 8px;
-      overflow: hidden;
-    }}
-    .panel table {{
-      width: 100%;
-      margin: 0;
-      border-radius: 0;
-      border-left: 0;
-      border-right: 0;
-      border-bottom: 0;
-    }}
-    th, td {{
-      padding: 10px;
-      border-bottom: 1px solid var(--line);
-      text-align: left;
-      vertical-align: top;
-    }}
-    th {{
-      color: var(--muted);
-      font-size: 12px;
-      font-weight: 600;
-      background: #fbfcfe;
-    }}
-    code {{
-      white-space: pre-wrap;
-      overflow-wrap: anywhere;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 12px;
-    }}
-    .badge {{
-      display: inline-block;
-      border-radius: 999px;
-      padding: 2px 8px;
-      font-size: 12px;
-      font-weight: 600;
-    }}
-    .incident {{
-      color: var(--blue);
-      background: #eaf1ff;
-    }}
-    .operational {{
-      color: var(--amber);
-      background: #fff3d6;
-    }}
-    .panel {{
-      margin: 0 24px 16px;
-      padding: 14px;
-    }}
-    dl {{
-      display: grid;
-      grid-template-columns: minmax(120px, 220px) 1fr;
-      gap: 8px 12px;
-      margin: 0;
-    }}
-    dt {{
-      color: var(--muted);
-    }}
-    dd {{
-      margin: 0;
-      overflow-wrap: anywhere;
-    }}
-    .empty {{
-      color: var(--muted);
-    }}
-    @media (max-width: 760px) {{
-      header, .summary, .filters, .panel {{
-        margin-left: 0;
-        margin-right: 0;
-        padding-left: 14px;
-        padding-right: 14px;
-      }}
-      table {{
-        display: block;
-        width: auto;
-        margin: 0 14px 16px;
-        overflow-x: auto;
-      }}
-      dl {{
-        grid-template-columns: 1fr;
-      }}
-    }}
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{esc(title)}</title>
+<style>
+  :root {{ color-scheme: light; --bg:#f7f8fa; --panel:#fff; --text:#18212f; --muted:#657083; --line:#d8dee8; --blue:#1f5fbf; }}
+  body {{ margin:0; background:var(--bg); color:var(--text); font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }}
+  header {{ display:flex; align-items:baseline; justify-content:space-between; padding:20px 24px 8px; }}
+  h1 {{ margin:0; font-size:22px; }} h2 {{ margin:0 0 10px; font-size:16px; }}
+  a {{ color:var(--blue); text-decoration:none; }} a:hover {{ text-decoration:underline; }}
+  .muted {{ color:var(--muted); }}
+  .views {{ display:flex; gap:6px; padding:0 24px; }}
+  .views a {{ padding:6px 12px; border:1px solid var(--line); border-radius:6px; background:var(--panel); color:var(--text); }}
+  .views a.on {{ background:var(--text); color:#fff; border-color:var(--text); }}
+  .states {{ padding:0 24px; margin:8px 0 12px; font-size:12px; }}
+  table {{ width:calc(100% - 48px); margin:0 24px 20px; border-collapse:collapse; background:var(--panel); border:1px solid var(--line); }}
+  .panel table {{ width:100%; margin:0; }}
+  th, td {{ text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); vertical-align:top; }}
+  th {{ font-size:12px; color:var(--muted); font-weight:600; }}
+  td.num {{ text-align:right; font-variant-numeric:tabular-nums; }}
+  .empty {{ color:var(--muted); text-align:center; padding:24px; }}
+  .state {{ display:inline-block; padding:1px 8px; border-radius:10px; font-size:12px; font-weight:600; background:#e8edf5; }}
+  .s-new {{ background:#fde2e1; color:#8a1c14; }} .s-reopened {{ background:#fbd5d5; color:#7a0f0f; }}
+  .s-triaged {{ background:#fff1cc; color:#7a5200; }} .s-fixing {{ background:#dbeafe; color:#1e40af; }}
+  .s-verifying {{ background:#e0f2e9; color:#1d6b43; }} .s-closed {{ background:#eceff3; color:#4b5563; }}
+  .tag {{ font-size:11px; color:var(--muted); border:1px solid var(--line); border-radius:8px; padding:0 6px; margin-left:4px; }}
+  .panel {{ background:var(--panel); border:1px solid var(--line); border-radius:8px; margin:0 24px 16px; padding:16px; }}
+  dl {{ display:grid; grid-template-columns:110px 1fr; gap:6px 12px; margin:0; }} dt {{ color:var(--muted); }} dd {{ margin:0; }}
+  .trail {{ margin:0; padding-left:18px; }} .trail li {{ margin-bottom:10px; }}
+  code {{ font:12px/1.4 ui-monospace,Menlo,monospace; word-break:break-word; }}
+</style>
 </head>
 <body>
 {body}

@@ -42,6 +42,8 @@ class Config:
     service_port: int
     http_timeout_seconds: float
     log_level: str
+    worker_token: str | None = None
+    lifecycle_sweep_seconds: int = 900
 
     @classmethod
     def from_env(cls) -> Config:
@@ -83,6 +85,8 @@ class Config:
             service_port=parse_int("SERVICE_PORT", 8094),
             http_timeout_seconds=float(os.environ.get("SRE_HTTP_TIMEOUT_SECONDS", "10")),
             log_level=os.environ.get("LOG_LEVEL", "INFO"),
+            worker_token=optional(os.environ.get("SRE_WORKER_TOKEN")),
+            lifecycle_sweep_seconds=parse_int("SRE_LIFECYCLE_SWEEP_SECONDS", 900),
         )
 
 

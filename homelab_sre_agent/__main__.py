@@ -34,6 +34,7 @@ def main() -> int:
         issue_notifier=IssueNotifier() if config.issue_notifications_enabled else None,
         diagnostic_publisher=diagnostic_publisher_from_config(config),
     )
+    start_lifecycle_sweeper(config, service)
     start_approval_poller(config, service)
     start_phone_approval_listener(config, service)
     SREServer(config=config, service=service).serve_forever()
@@ -77,6 +78,26 @@ def start_approval_poller(config: Config, service: SREService) -> None:
     thread = threading.Thread(target=poll_forever, name="sre-autofix-approvals", daemon=True)
     thread.start()
     logger.info("Autofix approval polling every %s seconds", config.approval_poll_seconds)
+
+
+def start_lifecycle_sweeper(config: Config, service: SREService) -> None:
+    logger = logging.getLogger("homelab-sre-agent.lifecycle")
+    if config.lifecycle_sweep_seconds <= 0:
+        logger.info("Lifecycle sweep disabled")
+        return
+
+    def sweep_forever() -> None:
+        while True:
+            try:
+                closed = service.sweep_lifecycle()
+                for item in closed:
+                    logger.info("Closed %s %s after its quiet window", item.service_name, item.fingerprint[:24])
+            except Exception:
+                logger.exception("Lifecycle sweep failed")
+            time.sleep(config.lifecycle_sweep_seconds)
+
+    threading.Thread(target=sweep_forever, name="sre-lifecycle-sweep", daemon=True).start()
+    logger.info("Lifecycle sweep every %s seconds", config.lifecycle_sweep_seconds)
 
 
 def start_phone_approval_listener(config: Config, service: SREService) -> None:

@@ -165,6 +165,16 @@ class GitHubClient:
             return
         self._request("POST", f"/repos/{repo_path(repo)}/issues/{issue_number}/comments", {"body": body})
 
+    def close_issue(self, *, repo: str, issue_number: int) -> None:
+        if self.dry_run:
+            self.dry_run_actions.append({"action": "close_issue", "repo": repo, "issue_number": issue_number})
+            return
+        self._request(
+            "PATCH",
+            f"/repos/{repo_path(repo)}/issues/{issue_number}",
+            {"state": "closed", "state_reason": "completed"},
+        )
+
     def find_open_issue_by_title(self, *, repo: str, title: str, label: str | None = None) -> IssueResult | None:
         if self.dry_run:
             return None
