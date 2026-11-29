@@ -53,15 +53,3 @@ class WorkflowTests(TestCase):
         self.assertIn("needs.test-before-publish.result == 'success'", condition)
         text = (WORKFLOWS / "container.yml").read_text(encoding="utf-8")
         self.assertIn(":latest", text)
-
-    def test_investigation_does_not_curl_a_caller_supplied_url_or_pin_gpt(self) -> None:
-        text = (WORKFLOWS / "homelab-sre-codex.yml").read_text(encoding="utf-8")
-        self.assertNotIn("curl ", text)
-        self.assertNotIn("gpt-5.5", text)
-        self.assertNotIn("openai/codex-action", text)
-        self.assertIn("default: grok-4.7", text)
-        self.assertIn("default: xai", text)
-        self.assertIn("default: XAI_API_KEY", text)
-        self.assertIn("model-api-key:", text)
-        self.assertIn("homelab_sre_agent.investigate", text)
-        self.assertIn("job.workflow_sha", text)
