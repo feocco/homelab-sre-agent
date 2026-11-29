@@ -21,3 +21,8 @@ class InvestigateExampleTests(TestCase):
         self.assertNotIn("@main", uses_lines[0])
         workflow = CODEX_WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("diagnostic_url:", workflow)
+        example = INVESTIGATE_EXAMPLE.read_text(encoding="utf-8")
+        self.assertIn("model-api-key:", example)
+        self.assertIn("grok-4.7", example)
+        self.assertNotIn("openai-api-key:", example)
+        self.assertNotIn("gpt-5.5", example)

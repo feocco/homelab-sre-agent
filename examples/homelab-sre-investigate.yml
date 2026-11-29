@@ -23,6 +23,9 @@ jobs:
       diagnostic_url: ${{ github.event.client_payload.diagnostic.url || github.event.client_payload.diagnostic_url || '' }}
       diagnostic_uploaded_at: ${{ github.event.client_payload.diagnostic.diagnostic_uploaded_at || github.event.client_payload.diagnostic_uploaded_at || '' }}
       diagnostic_expires_at: ${{ github.event.client_payload.diagnostic.diagnostic_expires_at || github.event.client_payload.diagnostic_expires_at || '' }}
+      model_provider: ${{ vars.SRE_MODEL_PROVIDER || 'xai' }}
+      model_name: ${{ vars.SRE_MODEL_NAME || 'grok-4.7' }}
+      model_api_key_name: ${{ vars.SRE_MODEL_API_KEY_NAME || 'XAI_API_KEY' }}
     secrets:
-      openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+      model-api-key: ${{ secrets.XAI_API_KEY }}
       sre-github-token: ${{ secrets.SRE_GITHUB_TOKEN }}
