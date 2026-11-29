@@ -695,7 +695,7 @@ services:
         def handle() -> None:
             try:
                 results.append(service.handle_incident(payload()))
-            except Exception as exc:  # pragma: no cover - asserted below
+            except Exception as exc:
                 errors.append(exc)
 
         threads = [threading.Thread(target=handle) for _ in range(3)]
