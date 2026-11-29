@@ -8,7 +8,7 @@ Runtime configuration for the deployed service belongs in the private
 - Local ignored secret values: `homelab-sre-agent/.env`
 - NAS-rendered runtime file: `/volume1/docker/homelab-config/homelab-sre-agent/.env`
 
-The public app repo should keep only examples and the code contract.
+This private app repo should keep only examples and the code contract.
 
 ## Defaults
 
@@ -29,7 +29,7 @@ The public app repo should keep only examples and the code contract.
   `SRE_ISSUE_COMMENT_COOLDOWN_SECONDS`.
 - Bundles repeated operational notifications into at most one phone notification
   per `SRE_OPERATIONAL_NOTIFICATION_COOLDOWN_SECONDS`.
-- Keeps Codex dispatch disabled unless service metadata sets `sre.autofix:
+- Keeps autofix dispatch disabled unless service metadata sets `sre.autofix:
   true` and an issue receives the `sre:autofix-approved` label.
 - Polls GitHub for approved SRE issues every `SRE_APPROVAL_POLL_SECONDS`.
 - Serves a read-only incident dashboard at `/incidents` on the same HTTP
@@ -90,8 +90,32 @@ The app stores the S3 object key and signs a temporary URL only after autofix is
 approved. Object cleanup belongs to the S3 bucket lifecycle policy; the current
 bucket policy expires diagnostic objects after 14 days.
 `SRE_DIAGNOSTIC_RETENTION_DAYS` should match that lifecycle window so dispatch
-payloads can tell Codex when the private diagnostic summary is expected to
-expire.
+payloads can tell the investigation when the private diagnostic summary is
+expected to expire.
+
+The investigation workflow fetches that pre-signed URL only when the host is
+exactly one of the virtual-hosted names for this bucket. The allowlist lives in
+`homelab_sre_agent/diagnostic_url.py` and is not taken from the dispatch
+payload. Other URLs are rejected. The URL is not written into the workflow
+logs.
+
+## Model Provider
+
+The investigation workflow calls a provider adapter. These variables select
+the provider, the model, and the environment variable that holds the API key.
+The key value stays in that variable or in the GitHub Actions secret passed as
+`model-api-key`. It is not written into the repository.
+
+```text
+SRE_MODEL_PROVIDER=xai
+SRE_MODEL_NAME=grok-4.7
+SRE_MODEL_API_KEY_NAME=XAI_API_KEY
+```
+
+`xai` and `openai` are the built-in providers. Both use their official HTTPS
+chat endpoint. Adding another provider means adding that endpoint in
+`homelab_sre_agent/model_provider.py`. The workflow does not accept an arbitrary
+base URL, so a repository variable cannot redirect the API key.
 
 Required secrets:
 
@@ -115,7 +139,7 @@ workflow and validate with:
 
 Service metadata can classify dependency failures as operational notify-only
 events. These events still write local diagnostics and recurrence state, but do
-not create a source-repo issue or dispatch Codex.
+not create a source-repo issue or dispatch autofix.
 
 ```yaml
 services:
@@ -154,14 +178,15 @@ Use this path:
 4. Keep the `pattern` specific enough that unrelated exceptions still become
    code-fix issues.
 
-If Codex is running in the source repo and determines that routing metadata is
-the right change, it should report the exact YAML to add in `homelab-config`
-instead of opening a source-repo PR that only suppresses the error.
+If the investigation is running in the source repo and determines that routing
+metadata is the right change, it should report the exact YAML to add in
+`homelab-config` instead of opening a source-repo PR that only suppresses the
+error.
 
 The reviewed Auto-PR path uses two labels:
 
-- `sre:metadata-suggested`: Codex found an operational route and posted exact
-  YAML in the source issue.
+- `sre:metadata-suggested`: the investigation found an operational route and
+  posted exact YAML in the source issue.
 - `sre:metadata-approved`: a human approved opening a `homelab-config` PR from
   the suggested YAML.
 

@@ -5,16 +5,19 @@ Small incident coordinator for homelab log events.
 `homelab-log-watcher` stays responsible for Docker log matching and incident
 webhook delivery. This service receives structured incidents, enriches them with
 Docker log context and deployment metadata, then creates or updates a GitHub
-issue and can send the phone notification for that issue. Codex-based autofix is
-opt-in per service and is triggered with a GitHub `repository_dispatch` event.
+issue and can send the phone notification for that issue. Autofix is opt-in
+per service and is triggered with a GitHub `repository_dispatch` event. The
+investigation workflow calls a model provider adapter. The default provider is
+xAI Grok (`grok-4.7`), selected with `SRE_MODEL_PROVIDER`, `SRE_MODEL_NAME`, and
+`SRE_MODEL_API_KEY_NAME`.
 
 This split is intentional: `homelab-log-watcher` detects log events, while
 `homelab-sre-agent` handles dedupe, recurrence history, issue lifecycle,
-notifications, diagnostic handoff, and Codex dispatch safety gates.
+notifications, diagnostic handoff, and autofix dispatch safety gates.
 
 ## Docs
 
-Runtime configuration lives in the private `homelab-config` repo. This public
+Runtime configuration lives in the private `homelab-config` repo. This private
 repo documents the contract and examples only:
 
 - [`docs/architecture.md`](docs/architecture.md): event pipeline, service
@@ -30,7 +33,7 @@ repo documents the contract and examples only:
 Authorization uses `Authorization: Bearer <SRE_INCIDENT_TOKEN>` when a token is
 configured.
 
-`GET /docs` serves browser-friendly API notes for the public HTTP surface, and
+`GET /docs` serves browser-friendly API notes for the HTTP API, and
 `GET /openapi.json` serves the matching OpenAPI 3.1 schema.
 
 ## Incident Dashboard
@@ -43,7 +46,7 @@ the incident pipeline.
 
 ## Metadata
 
-Private deployment metadata belongs in `homelab-config`, not this public app
+Private deployment metadata belongs in `homelab-config`, not this private app
 repo. See `examples/services.yaml` for the supported shape.
 
 The metadata file is mounted read-only into the container and reloaded for each

@@ -1,13 +1,13 @@
 # Diagnostic Handoff Security
 
-The diagnostic handoff exists to give cloud Codex enough context to investigate
-an approved incident without giving it access to the NAS or local network.
+The diagnostic handoff exists to give an approved investigation enough context
+without giving it access to the NAS or local network. The repository is private.
 
 ## Plain-English Model
 
-The SRE agent opens a GitHub issue when an incident is reported. At that point,
-the issue body stays public-safe and includes only redacted issue context plus a
-local NAS diagnostic reference.
+The SRE agent opens a GitHub issue when an incident is reported. Issues live in
+private repositories. The issue body stays redacted and includes only redacted
+issue context plus a local NAS diagnostic reference.
 
 Operational/downstream incidents are different: the SRE agent still writes the
 local NAS diagnostic bundle and recurrence state, but it does not create a
@@ -25,14 +25,18 @@ summary to private S3 when it creates or updates the GitHub issue. It stores the
 S3 object key in local SQLite state, not a long-lived URL.
 
 The URL handoff happens later, when an autofix is approved and the NAS-hosted
-SRE agent dispatches the Codex workflow. At dispatch time, the SRE agent creates
-a short-lived pre-signed URL for the stored object. The URL is passed in the
-`repository_dispatch` payload so the GitHub Actions workflow can fetch the
-diagnostic context before running Codex.
+SRE agent dispatches the investigation workflow. At dispatch time, the SRE agent
+creates a short-lived pre-signed URL for the stored object. The URL is passed
+in the `repository_dispatch` payload. The workflow fetches it only when the host
+exactly matches a known diagnostic bucket host. The allowlist is fixed in
+`homelab_sre_agent/diagnostic_url.py`. It is not taken from the dispatch
+payload, and redirects are rejected. The URL is not written into the workflow
+logs.
 
-S3 is not connecting to Codex. Codex is making an outbound HTTPS request to S3
-using a temporary signed URL. The NAS is not exposed publicly, and Codex does
-not receive SSH access, Docker socket access, or AWS credentials.
+S3 is not connecting to the model provider. The workflow makes one outbound
+HTTPS GET to the allowlisted host using the temporary signed URL. The NAS is
+not exposed publicly, and the workflow does not receive SSH access, Docker
+socket access, or AWS credentials.
 
 ## Network Path
 
@@ -46,11 +50,11 @@ homelab-sre-agent -> GitHub
 homelab-sre-agent -> S3
   outbound HTTPS upload of incident-time diagnostic summary
 
-GitHub Actions / Codex -> S3
-  outbound HTTPS GET using the pre-signed URL
+GitHub Actions -> S3
+  outbound HTTPS GET of an allowlisted pre-signed URL
 ```
 
-There is no inbound path from GitHub Actions or Codex to the NAS.
+There is no inbound path from GitHub Actions or the model provider to the NAS.
 
 ## Why The Private Bucket Is Fetchable
 
@@ -61,17 +65,18 @@ for one object. Anyone without the URL still has no public bucket access.
 
 ## What Is Uploaded
 
-The S3 object is a diagnostic summary for Codex, not the raw full local log
+The S3 object is a diagnostic summary for the investigation, not the raw full local log
 bundle. It includes issue metadata, deployment metadata, recurrence counts, and
 the local diagnostic reference. Full diagnostic bundles remain on the NAS.
 
 Notify-only operational incidents are not uploaded to S3 in v1 because there is
-no approved Codex investigation and no cloud workflow that needs the context.
+no approved investigation and no cloud workflow that needs the context.
 
-The public GitHub issue still needs strict redaction because it is the durable
-public record. The S3 object is private and short-lived, but it should still be
-bounded and avoid unnecessary secrets because a pre-signed URL is bearer-style
-access while it is valid.
+GitHub issues are private because the repositories are private. They still need
+strict redaction: issue text is copied into comments, pull requests, and model
+prompts, and a pre-signed URL is bearer-style access while it is valid. The S3
+object is private and short-lived, and it should still be bounded and avoid
+unnecessary secrets.
 
 ## Security Controls
 
@@ -81,9 +86,10 @@ access while it is valid.
 - Diagnostic objects expire automatically through bucket lifecycle policy.
 - The NAS IAM credential is scoped to the diagnostic prefix.
 - GitHub Actions does not receive AWS credentials.
-- Codex receives only a temporary URL for one object.
-- If diagnostic publishing fails, Codex still runs from GitHub issue context and
-  must state that diagnostics were unavailable.
+- The workflow receives only a temporary URL for one object and fetches it only
+  from an allowlisted diagnostic host.
+- If diagnostic publishing fails, the investigation still runs from GitHub issue
+  context and must state that diagnostics were unavailable.
 
 ## Downsides
 
@@ -110,9 +116,10 @@ cleanup policy.
 
 ## Current Tradeoff
 
-This is a deliberate middle ground: Codex gets better incident context, but only
-after explicit approval and without any route into the local network. The S3
-object exists before approval, but it remains private and unreadable to Codex
-until the NAS signs a short-lived URL. For now, a least-privilege long-lived IAM
-access key is acceptable. If this pattern expands, move toward short-lived AWS
-credentials and stricter object-level audit.
+This is a deliberate middle ground: an approved investigation gets better
+incident context, but only after explicit approval and without any route into
+the local network. The S3 object exists before approval, but it remains private
+and unreadable to the workflow until the NAS signs a short-lived URL. For now,
+a least-privilege long-lived IAM access key is acceptable. If this pattern
+expands, move toward short-lived AWS credentials and stricter object-level
+audit.

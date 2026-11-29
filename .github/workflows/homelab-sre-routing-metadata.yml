@@ -36,13 +36,13 @@ jobs:
           fi
 
       - name: Checkout SRE agent
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           path: homelab-sre-agent
           persist-credentials: false
 
       - name: Checkout homelab-config
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           repository: feocco/homelab-config
           token: ${{ secrets.SRE_GITHUB_TOKEN }}
@@ -85,7 +85,7 @@ jobs:
       - name: Create homelab-config pull request
         if: ${{ steps.apply.outputs.changed == 'true' }}
         id: create_pr
-        uses: peter-evans/create-pull-request@c5a7806660adbe173f04e3e038b0ccdcd758773c
+        uses: peter-evans/create-pull-request@c5a7806660adbe173f04e3e038b0ccdcd758773c # v6.1.0
         with:
           token: ${{ secrets.SRE_GITHUB_TOKEN }}
           path: homelab-config
