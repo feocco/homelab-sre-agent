@@ -133,6 +133,7 @@ class LifecycleStore:
         self.connection = state.connection
         self._lock = state._lock
         self.migrate()
+        self.refresh_titles()
 
     # Numbered, idempotent migrations. Before the first one that has not run,
     # copy the database to <name>.pre-migration-NNN.bak next to it.
@@ -152,6 +153,25 @@ class LifecycleStore:
                 )
                 self.connection.commit()
                 LOGGER.info("Applied lifecycle migration %03d", version)
+
+    # Titles are derived from log lines, so re-deriving them is safe to repeat.
+    # Rows backfilled before clean_title learned a rule pick it up on start.
+    def refresh_titles(self) -> int:
+        with self._lock:
+            rows = self.connection.execute("SELECT family_type, fingerprint, title FROM incident_lifecycle").fetchall()
+            changed = 0
+            for family_type, fingerprint, title in rows:
+                cleaned = clean_title(str(title or ""))
+                if cleaned != title:
+                    self.connection.execute(
+                        "UPDATE incident_lifecycle SET title = ? WHERE family_type = ? AND fingerprint = ?",
+                        (cleaned, family_type, fingerprint),
+                    )
+                    changed += 1
+            self.connection.commit()
+        if changed:
+            LOGGER.info("Re-derived %d incident family titles", changed)
+        return changed
 
     def _backup(self, version: int) -> None:
         path = Path(self.state.path)
