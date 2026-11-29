@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import itertools
-import secrets
 import sqlite3
 import threading
 from dataclasses import dataclass
@@ -449,19 +448,6 @@ class StateStore:
             ).fetchone()
             return incident_from_row(row)
 
-    def get_incident_by_issue(self, *, issue_repo: str, issue_number: int) -> IncidentRecord | None:
-        with self._lock:
-            row = self.connection.execute(
-                """
-                SELECT * FROM incidents
-                WHERE issue_repo = ? AND issue_number = ?
-                ORDER BY last_seen_at DESC
-                LIMIT 1
-                """,
-                (issue_repo, issue_number),
-            ).fetchone()
-            return incident_from_row(row)
-
     def recent_incident_for_service(
         self,
         *,
@@ -554,19 +540,6 @@ class StateStore:
             )
             self.connection.commit()
             return self.recurrence_summary(fingerprint=fingerprint, now=observed_at)
-
-    def set_diagnostic_object_key(self, *, fingerprint: str, object_key: str, uploaded_at: datetime) -> None:
-        with self._lock:
-            self.connection.execute(
-                """
-                UPDATE incidents
-                SET latest_diagnostic_object_key = ?,
-                    latest_diagnostic_uploaded_at = ?
-                WHERE fingerprint = ?
-                """,
-                (object_key, format_dt(uploaded_at), fingerprint),
-            )
-            self.connection.commit()
 
     def recurrence_summary(self, *, fingerprint: str, now: datetime) -> RecurrenceSummary:
         with self._lock:
@@ -668,86 +641,6 @@ class StateStore:
                 (format_dt(now), fingerprint),
             )
             self.connection.commit()
-
-    def dispatch_count(self, *, source_repo: str | None = None, since: datetime) -> int:
-        with self._lock:
-            if source_repo is None:
-                row = self.connection.execute(
-                    "SELECT COUNT(*) AS count FROM dispatches WHERE created_at >= ?",
-                    (format_dt(since),),
-                ).fetchone()
-            else:
-                row = self.connection.execute(
-                    "SELECT COUNT(*) AS count FROM dispatches WHERE source_repo = ? AND created_at >= ?",
-                    (source_repo, format_dt(since)),
-                ).fetchone()
-            return int(row["count"])
-
-    def recent_dispatch_exists(self, *, fingerprint: str, since: datetime) -> bool:
-        with self._lock:
-            row = self.connection.execute(
-                "SELECT 1 FROM dispatches WHERE fingerprint = ? AND created_at >= ? LIMIT 1",
-                (fingerprint, format_dt(since)),
-            ).fetchone()
-            return row is not None
-
-    def record_dispatch(self, *, source_repo: str, service_name: str, fingerprint: str, now: datetime) -> None:
-        with self._lock:
-            self.connection.execute(
-                "INSERT INTO dispatches (source_repo, service_name, fingerprint, created_at) VALUES (?, ?, ?, ?)",
-                (source_repo, service_name, fingerprint, format_dt(now)),
-            )
-            self.connection.commit()
-
-    def create_phone_approval_token(
-        self,
-        *,
-        fingerprint: str,
-        service_name: str,
-        issue_repo: str,
-        issue_number: int,
-        issue_url: str,
-        now: datetime,
-    ) -> str:
-        token = secrets.token_urlsafe(24)
-        with self._lock:
-            self.connection.execute(
-                """
-                INSERT INTO phone_approval_tokens (
-                  token, fingerprint, service_name, issue_repo, issue_number, issue_url, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (token, fingerprint, service_name, issue_repo, issue_number, issue_url, format_dt(now)),
-            )
-            self.connection.commit()
-        return token
-
-    def consume_phone_approval_token(
-        self,
-        token: str,
-        *,
-        now: datetime,
-        max_age_seconds: int,
-    ) -> PhoneApprovalToken | None:
-        cutoff = format_dt(now - timedelta(seconds=max_age_seconds))
-        timestamp = format_dt(now)
-        with self._lock:
-            row = self.connection.execute(
-                """
-                SELECT * FROM phone_approval_tokens
-                WHERE token = ? AND used_at IS NULL AND created_at >= ?
-                LIMIT 1
-                """,
-                (token, cutoff),
-            ).fetchone()
-            if row is None:
-                return None
-            self.connection.execute(
-                "UPDATE phone_approval_tokens SET used_at = ? WHERE token = ?",
-                (timestamp, token),
-            )
-            self.connection.commit()
-            return phone_approval_token_from_row(row)
 
     def list_dashboard_families(
         self,

@@ -3,17 +3,18 @@
 Small incident coordinator for homelab log events.
 
 `homelab-log-watcher` stays responsible for Docker log matching and incident
-webhook delivery. This service receives structured incidents, enriches them with
-Docker log context and deployment metadata, then creates or updates a GitHub
-issue and can send the phone notification for that issue. Autofix is opt-in
-per service and is triggered with a GitHub `repository_dispatch` event. The
-investigation workflow calls a model provider adapter. The default provider is
-xAI Grok (`grok-4.7`), selected with `SRE_MODEL_PROVIDER`, `SRE_MODEL_NAME`, and
-`SRE_MODEL_API_KEY_NAME`.
+webhook delivery. This service receives structured incidents, fingerprints each
+error family without a model call, enriches it with Docker log context and
+deployment metadata, and creates or updates a GitHub issue.
 
-This split is intentional: `homelab-log-watcher` detects log events, while
-`homelab-sre-agent` handles dedupe, recurrence history, issue lifecycle,
-notifications, diagnostic handoff, and autofix dispatch safety gates.
+Every family moves through a triage lifecycle: `new`, `triaged` (noise or
+actionable, with a reason), `fixing`, `verifying`, `closed`, and `reopened`.
+Each move writes one row to the `transitions` audit table. New and reopened
+families go to
+[`homelab-incident-worker`](https://github.com/feocco/homelab-incident-worker),
+an Agent SDK worker that triages them and drafts fix pull requests. Nothing
+here merges or deploys. A verifying family closes, with its GitHub issue,
+once it stays quiet for its window.
 
 ## Docs
 
@@ -24,8 +25,6 @@ repo documents the contract and examples only:
   boundaries, and external connections.
 - [`docs/configuration.md`](docs/configuration.md): environment variables and
   `homelab-config` ownership.
-- [`docs/diagnostic-security.md`](docs/diagnostic-security.md): diagnostic S3
-  handoff, network path, and security tradeoffs.
 
 ## Incident API
 
@@ -38,11 +37,25 @@ configured.
 
 ## Incident Dashboard
 
-`GET /incidents` serves a small read-only dashboard over the local SQLite state.
-It shows incident families, operational/downstream families, observation counts,
-linked GitHub issues, approval tokens, dispatch history, and best-effort PR
-state. It does not approve autofix, retry dispatches, create issues, or change
-the incident pipeline.
+`GET /incidents` serves a read-only triage list over the local SQLite state:
+state, service, cleaned title, count, last seen, decision and reason, links,
+and time in state, with open, stale, closed, and all views.
+`/incidents/family` shows one family's audit trail.
+
+## Worker API
+
+`/v1/worker/incidents` lists, reads, and transitions families for the incident
+worker. It needs `Authorization: Bearer <SRE_WORKER_TOKEN>` and answers 503
+when the token is unset.
+
+## Suppressions
+
+Known noise that cannot be fixed in the app's code is listed in
+`suppressions.yaml` (path `SRE_SUPPRESSIONS_PATH`, default
+`/app/config/suppressions.yaml`). Each entry needs `id`, `service`, `match` (a
+regular expression), `reason`, and `expires` (an ISO date at most 90 days out).
+An entry without them, or past its expiry, is ignored, so noise comes back
+instead of hiding forever.
 
 ## Metadata
 
@@ -51,7 +64,7 @@ repo. See `examples/services.yaml` for the supported shape.
 
 The metadata file is mounted read-only into the container and reloaded for each
 incident. A normal `homelab-config` deploy is enough to update mappings,
-runbook links, and `sre.autofix` choices; the SRE agent does not need a code
+and runbook links; the SRE agent does not need a code
 change for metadata-only edits.
 
 Services must set `sre.enabled: true` to create or update issues. Unknown

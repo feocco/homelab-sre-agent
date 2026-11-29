@@ -8,52 +8,28 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 from .config import Config
 from .docker_logs import DockerLogCollector
-from .github import GitHubAPIError, GitHubClient, GitHubIssue, IssueResult
+from .github import GitHubAPIError, GitHubClient, IssueResult
 from .lifecycle import CLOSED, DEFAULT_QUIET_HOURS, Lifecycle, LifecycleStore, clean_title
 from .metadata import CatalogUnavailableError, ServiceCatalog, ServiceMetadata
-from .notifications import PHONE_APPROVAL_TOKEN_TTL_SECONDS, IssueNotifier, make_approval_action
+from .notifications import IssueNotifier
 from .redact import redact_text
-from .state import CommentRollup, RecurrenceSummary, StateStore, format_dt, parse_dt, utc_now
+from .state import CommentRollup, RecurrenceSummary, StateStore, parse_dt, utc_now
+from .suppressions import load_suppressions
 
 LOGGER = logging.getLogger("homelab-sre-agent")
 MAX_PUBLIC_LINE_CHARS = 1000
 ISSUE_CREATE_CLAIM_TTL_SECONDS = 300
 EXCEPTION_RE = re.compile(r"\b([A-Za-z_][\w.]*Error|Exception):\s+(.+)")
-AUTOFIX_PENDING_LABEL = "sre:autofix-pending"
-AUTOFIX_APPROVED_LABEL = "sre:autofix-approved"
-AUTOFIX_STARTED_LABEL = "sre:autofix-started"
-AUTOFIX_BLOCKED_LABEL = "sre:autofix-blocked"
-HUMAN_INVESTIGATING_LABEL = "sre:human-investigating"
 SRE_LABEL = "homelab-sre"
 AGENT_COMMENT_HEADER = "**homelab-sre-agent**"
-LEGACY_AUTOFIX_STATUS_LABELS = (AUTOFIX_PENDING_LABEL, AUTOFIX_STARTED_LABEL, AUTOFIX_BLOCKED_LABEL)
-AUTOFIX_LABELS = {
-    AUTOFIX_APPROVED_LABEL: ("bbf7d0", "Approval for the homelab SRE agent to dispatch Codex."),
-    HUMAN_INVESTIGATING_LABEL: ("ddd6fe", "A human is investigating; SRE autofix should not start."),
-}
 
 
 class IncidentPayloadError(ValueError):
     pass
-
-
-class DiagnosticPublisher(Protocol):
-    def upload(
-        self,
-        *,
-        service: ServiceMetadata,
-        issue: IssueResult,
-        state_key: str,
-        diagnostic_reference: str,
-        recurrence: RecurrenceSummary,
-        now: datetime,
-    ) -> str: ...
-
-    def presign(self, object_key: str) -> str: ...
 
 
 @dataclass(frozen=True)
@@ -127,7 +103,6 @@ class SREService:
         logs: DockerLogCollector,
         issue_notifier: IssueNotifier | None = None,
         now_func: Callable[[], datetime] | None = None,
-        diagnostic_publisher: DiagnosticPublisher | None = None,
         triage_notifier: Callable[[Lifecycle], None] | None = None,
     ) -> None:
         self.config = config
@@ -140,7 +115,6 @@ class SREService:
         self.logs = logs
         self.issue_notifier = issue_notifier
         self.now_func = now_func or utc_now
-        self.diagnostic_publisher = diagnostic_publisher
         self.triage_notifier = triage_notifier
         self.lifecycle = LifecycleStore(state)
         backfilled = self.lifecycle.backfill(self.now_func())
@@ -155,6 +129,28 @@ class SREService:
         if not service.sre_enabled:
             LOGGER.info("Ignored incident for %s container=%s: sre disabled", service.name, incident.container_name)
             return {"ok": True, "status": "ignored", "reason": "sre disabled", "service": service.name}
+
+        suppression = next(
+            (
+                item
+                for item in load_suppressions(self.config.suppressions_path, now.date())
+                if item.matches(service.name, incident.line)
+            ),
+            None,
+        )
+        if suppression is not None:
+            LOGGER.info(
+                "Suppressed incident for %s by %s (expires %s)",
+                service.name,
+                suppression.id,
+                suppression.expires.isoformat(),
+            )
+            return {
+                "ok": True,
+                "status": "suppressed",
+                "service": service.name,
+                "suppression": {"id": suppression.id, "expires": suppression.expires.isoformat()},
+            }
 
         raw_logs = self._collect_logs(service, incident, now)
         bundle = self._write_diagnostic_bundle(service, incident, raw_logs, now)
@@ -226,18 +222,9 @@ class SREService:
                     state_key,
                     {"issue_repo": issue.repo, "issue_number": issue.number, "issue_url": issue.url},
                 )
-                self._upload_diagnostic_summary(
-                    service=service,
-                    issue=issue_result,
-                    state_key=state_key,
-                    diagnostic_reference=bundle.reference,
-                    recurrence=recurrence,
-                    now=now,
-                )
                 if issue_action == "created":
                     self._notify_issue_created(service, incident, analysis, sanitized_line, state_key, issue, now)
             elif claim.action == "issue_creation_in_flight":
-                dispatch = self._autofix_wait_status(service)
                 LOGGER.info("Deferred issue update for %s fingerprint=%s", service.name, incident.fingerprint[:12])
                 return {
                     "ok": True,
@@ -245,7 +232,6 @@ class SREService:
                     "service": service.name,
                     "lifecycle": lifecycle.state,
                     "issue": None,
-                    "dispatch": dispatch,
                     "diagnostic": {"path": bundle.path, "reference": bundle.reference},
                     "dry_run": self.config.dry_run,
                 }
@@ -271,15 +257,6 @@ class SREService:
                     )
                     self.state.mark_comment_sent(fingerprint=state_key, now=now)
                 issue_action = "updated"
-                if issue_result.number:
-                    self._upload_diagnostic_summary(
-                        service=service,
-                        issue=issue_result,
-                        state_key=state_key,
-                        diagnostic_reference=bundle.reference,
-                        recurrence=recurrence,
-                        now=now,
-                    )
 
         except (GitHubAPIError, OSError) as exc:
             # The observation and diagnostics are already stored. A GitHub failure
@@ -305,7 +282,6 @@ class SREService:
                 "dry_run": self.config.dry_run,
             }
 
-        dispatch = self._autofix_wait_status(service)
         LOGGER.info("%s issue for %s fingerprint=%s", issue_action, service.name, incident.fingerprint[:12])
         return {
             "ok": True,
@@ -313,36 +289,9 @@ class SREService:
             "service": service.name,
             "lifecycle": lifecycle.state,
             "issue": {"repo": issue_result.repo, "number": issue_result.number, "url": issue_result.url},
-            "dispatch": dispatch,
             "diagnostic": {"path": bundle.path, "reference": bundle.reference},
             "dry_run": self.config.dry_run,
         }
-
-    def _upload_diagnostic_summary(
-        self,
-        *,
-        service: ServiceMetadata,
-        issue: IssueResult,
-        state_key: str,
-        diagnostic_reference: str,
-        recurrence: RecurrenceSummary,
-        now: datetime,
-    ) -> None:
-        if self.diagnostic_publisher is None:
-            return
-        try:
-            object_key = self.diagnostic_publisher.upload(
-                service=service,
-                issue=issue,
-                state_key=state_key,
-                diagnostic_reference=diagnostic_reference,
-                recurrence=recurrence,
-                now=now,
-            )
-        except Exception:
-            LOGGER.exception("Could not upload diagnostic context for %s", state_key)
-            return
-        self.state.set_diagnostic_object_key(fingerprint=state_key, object_key=object_key, uploaded_at=now)
 
     def _handle_operational_incident(
         self,
@@ -418,21 +367,6 @@ class SREService:
             "diagnostic": {"path": bundle.path, "reference": bundle.reference},
             "dry_run": self.config.dry_run,
         }
-
-    def poll_autofix_approvals(self, now: datetime | None = None) -> dict[str, Any]:
-        now = now or utc_now()
-        catalog = self._catalog()
-        repos = self._autofix_issue_repos(catalog)
-        results: list[dict[str, Any]] = []
-
-        for repo in repos:
-            issues = self.github.list_open_issues_with_label(repo=repo, label=AUTOFIX_APPROVED_LABEL)
-            for issue in issues:
-                results.append(self._handle_autofix_approval(catalog, issue, now))
-
-        if results:
-            LOGGER.info("Processed %s approved autofix issue(s)", len(results))
-        return {"ok": True, "checked_repos": repos, "processed": len(results), "results": results}
 
     def _collect_logs(self, service: ServiceMetadata, incident: Incident, now: datetime) -> str:
         try:
@@ -517,339 +451,8 @@ class SREService:
         digest = hashlib.sha256(signature.encode("utf-8")).hexdigest()
         return f"episode:{service.name}:{digest}"
 
-    def _dispatch_codex_for_issue(
-        self,
-        service: ServiceMetadata,
-        issue: IssueResult,
-        state_key: str,
-        now: datetime,
-    ) -> dict[str, Any]:
-        if service.unknown:
-            return {"attempted": False, "reason": "unknown service"}
-        if not service.autofix:
-            return {"attempted": False, "reason": "autofix disabled"}
-        if not service.source_repo:
-            return {"attempted": False, "reason": "source repo missing"}
-        cooldown_since = now - timedelta(seconds=self.config.investigation_cooldown_seconds)
-        if self.state.recent_dispatch_exists(fingerprint=state_key, since=cooldown_since):
-            return {"attempted": False, "reason": "investigation cooldown"}
-        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        if self.state.dispatch_count(source_repo=service.source_repo, since=day_start) >= service.repo_daily_limit:
-            return {"attempted": False, "reason": "repo daily limit"}
-        if self.state.dispatch_count(since=day_start) >= self.config.codex_global_daily_limit:
-            return {"attempted": False, "reason": "global daily limit"}
-
-        fingerprint = dispatch_fingerprint(state_key)
-        branch = f"codex/sre-{issue.number}-{fingerprint}"
-        if self.github.open_pull_request_exists(repo=service.source_repo, branch=branch):
-            return {"attempted": False, "reason": "open SRE PR", "branch": branch}
-
-        payload = {
-            "issue_number": issue.number,
-            "issue_url": issue.url,
-            "fingerprint": fingerprint,
-            "state_fingerprint": state_key,
-            "service_name": service.name,
-            "container_name": service.containers[0] if service.containers else service.name,
-            "deployment_repo": service.deploy_repo,
-            "deployment_path": service.deploy_path,
-        }
-        record = self.state.get_incident(state_key)
-        if self.diagnostic_publisher is not None and record is not None:
-            reference = record.latest_diagnostic_reference or ""
-            object_key = record.latest_diagnostic_object_key or ""
-            if reference and object_key:
-                try:
-                    payload["diagnostic"] = {
-                        "url": self.diagnostic_publisher.presign(object_key),
-                        "reference": reference,
-                        **self._diagnostic_retention_payload(record),
-                    }
-                except Exception:
-                    LOGGER.exception("Could not publish diagnostic context for %s", state_key)
-        self.github.repository_dispatch(
-            repo=service.source_repo,
-            event_type="homelab-sre-investigate",
-            client_payload=payload,
-        )
-        self.state.record_dispatch(
-            source_repo=service.source_repo,
-            service_name=service.name,
-            fingerprint=state_key,
-            now=now,
-        )
-        return {
-            "attempted": True,
-            "repo": service.source_repo,
-            "event_type": "homelab-sre-investigate",
-            "branch": branch,
-        }
-
-    def _diagnostic_retention_payload(self, record) -> dict[str, str]:
-        uploaded_at = parse_dt(record.latest_diagnostic_uploaded_at)
-        if uploaded_at is None:
-            return {}
-        payload = {"diagnostic_uploaded_at": format_dt(uploaded_at)}
-        if self.config.diagnostic_retention_days > 0:
-            expires_at = uploaded_at + timedelta(days=self.config.diagnostic_retention_days)
-            payload["diagnostic_expires_at"] = format_dt(expires_at)
-        return payload
-
-    def ensure_autofix_labels(self) -> None:
-        self._ensure_autofix_labels(self._autofix_issue_repos(self._catalog()))
-
-    def approve_autofix_from_phone(self, token: str, now: datetime | None = None) -> dict[str, Any]:
-        now = now or utc_now()
-        approval = self.state.consume_phone_approval_token(
-            token,
-            now=now,
-            max_age_seconds=PHONE_APPROVAL_TOKEN_TTL_SECONDS,
-        )
-        if approval is None:
-            return {"ok": True, "status": "ignored", "reason": "unknown stale or used token"}
-
-        self._ensure_labels(approval.issue_repo, (AUTOFIX_APPROVED_LABEL,))
-        self.github.add_issue_labels(
-            repo=approval.issue_repo,
-            issue_number=approval.issue_number,
-            labels=[AUTOFIX_APPROVED_LABEL],
-        )
-        self.github.comment_issue(
-            repo=approval.issue_repo,
-            issue_number=approval.issue_number,
-            body=agent_comment(
-                "Autofix approved from the phone notification. The SRE agent will run normal safety gates before dispatching Codex."
-            ),
-        )
-        return {
-            "ok": True,
-            "status": "approved",
-            "issue": {
-                "repo": approval.issue_repo,
-                "number": approval.issue_number,
-                "url": approval.issue_url,
-            },
-        }
-
-    def _handle_autofix_approval(
-        self,
-        catalog: ServiceCatalog,
-        issue: GitHubIssue,
-        now: datetime,
-    ) -> dict[str, Any]:
-        labels = set(issue.labels)
-        if SRE_LABEL not in labels:
-            return {"issue": issue.number, "status": "ignored", "reason": "missing homelab-sre label"}
-        if HUMAN_INVESTIGATING_LABEL in labels:
-            return {"issue": issue.number, "status": "skipped", "reason": "human investigating"}
-
-        record = self.state.get_incident_by_issue(issue_repo=issue.repo, issue_number=issue.number)
-        if record is None:
-            return self._block_autofix(
-                issue,
-                reason="no matching incident state",
-                comment=self._autofix_block_comment(reason="no matching incident state"),
-            )
-
-        service = next(
-            (
-                item
-                for item in catalog.services
-                if item.name == record.service_name and item.issue_repo == record.issue_repo
-            ),
-            None,
-        )
-        if service is None:
-            return self._block_autofix(
-                issue,
-                reason="service metadata missing",
-                comment=self._autofix_block_comment(
-                    reason="service metadata missing",
-                    service_name=record.service_name,
-                ),
-            )
-
-        issue_result = IssueResult(repo=issue.repo, number=issue.number, url=issue.url)
-        try:
-            dispatch = self._dispatch_codex_for_issue(service, issue_result, record.fingerprint, now)
-        except Exception as exc:
-            LOGGER.exception("Autofix dispatch failed for %s#%s", issue.repo, issue.number)
-            return self._block_autofix(
-                issue,
-                reason="dispatch error",
-                comment=self._autofix_block_comment(
-                    reason="dispatch error",
-                    service_name=service.name,
-                    source_repo=service.source_repo,
-                    detail=redact_text(str(exc), limit=MAX_PUBLIC_LINE_CHARS),
-                ),
-            )
-        if dispatch.get("attempted"):
-            self._mark_autofix_started(issue, dispatch)
-            return {"issue": issue.number, "status": "dispatched", "dispatch": dispatch}
-
-        reason = str(dispatch.get("reason") or "dispatch blocked")
-        if reason in {"investigation cooldown", "open SRE PR"}:
-            self._mark_autofix_started(issue, dispatch)
-            return {"issue": issue.number, "status": "already-started", "dispatch": dispatch}
-
-        return self._block_autofix(
-            issue,
-            reason=reason,
-            comment=self._autofix_block_comment(
-                reason=reason,
-                service_name=service.name,
-                source_repo=service.source_repo,
-                repo_daily_limit=service.repo_daily_limit,
-            ),
-        )
-
-    def _mark_autofix_started(self, issue: GitHubIssue, dispatch: dict[str, Any]) -> None:
-        self._remove_autofix_control_labels(issue)
-        self.github.comment_issue(
-            repo=issue.repo, issue_number=issue.number, body=self._autofix_dispatch_comment(dispatch)
-        )
-
-    def _block_autofix(self, issue: GitHubIssue, *, reason: str, comment: str) -> dict[str, Any]:
-        self._remove_autofix_control_labels(issue)
-        self.github.comment_issue(repo=issue.repo, issue_number=issue.number, body=comment)
-        return {"issue": issue.number, "status": "blocked", "reason": reason}
-
-    def _remove_autofix_control_labels(self, issue: GitHubIssue) -> None:
-        self.github.remove_issue_label(repo=issue.repo, issue_number=issue.number, label=AUTOFIX_APPROVED_LABEL)
-        for label in LEGACY_AUTOFIX_STATUS_LABELS:
-            self.github.remove_issue_label(repo=issue.repo, issue_number=issue.number, label=label)
-
-    def _autofix_dispatch_comment(self, dispatch: dict[str, Any]) -> str:
-        branch = dispatch.get("branch")
-        reason = str(dispatch.get("reason") or "")
-        if dispatch.get("attempted"):
-            lines = [
-                "Autofix approval accepted.",
-                "",
-                "- Result: sent `repository_dispatch` to the source repo.",
-                f"- Source repo: `{dispatch.get('repo')}`",
-                f"- Event type: `{dispatch.get('event_type')}`",
-            ]
-            if branch:
-                lines.append(f"- Expected branch: `{branch}`")
-            return agent_comment("\n".join(lines))
-
-        if reason == "open SRE PR":
-            lines = [
-                "Autofix approval accepted, but no new Codex workflow was dispatched.",
-                "",
-                "- Reason: an open SRE pull request already exists for this issue.",
-            ]
-            if branch:
-                lines.append(f"- Existing branch: `{branch}`")
-            return agent_comment("\n".join(lines))
-
-        if reason == "investigation cooldown":
-            return agent_comment(
-                "\n".join(
-                    [
-                        "Autofix approval accepted, but no new Codex workflow was dispatched.",
-                        "",
-                        "- Reason: this issue is still inside the investigation cooldown for this incident fingerprint.",
-                        f"- Cooldown: `{self.config.investigation_cooldown_seconds}` seconds.",
-                    ]
-                )
-            )
-
-        return agent_comment(
-            "\n".join(
-                [
-                    "Autofix approval accepted, but no new Codex workflow was dispatched.",
-                    "",
-                    f"- Reason: `{reason or 'unknown'}`",
-                ]
-            )
-        )
-
-    def _autofix_block_comment(
-        self,
-        *,
-        reason: str,
-        service_name: str | None = None,
-        source_repo: str | None = None,
-        repo_daily_limit: int | None = None,
-        detail: str | None = None,
-    ) -> str:
-        lines = [
-            "Autofix approval was not dispatched.",
-            "",
-            f"- Reason: `{reason}`",
-        ]
-        if service_name:
-            lines.append(f"- Service: `{service_name}`")
-        if source_repo:
-            lines.append(f"- Source repo: `{source_repo}`")
-
-        if reason == "global daily limit":
-            lines.extend(
-                [
-                    "- What happened: the SRE agent already reached its global Codex dispatch cap for today.",
-                    f"- Current limit: `{self.config.codex_global_daily_limit}` dispatch(es) per UTC day via `SRE_CODEX_GLOBAL_DAILY_LIMIT`.",
-                    "- Retry: wait until the next UTC day, or raise the global limit and apply `sre:autofix-approved` again.",
-                ]
-            )
-        elif reason == "repo daily limit":
-            limit = repo_daily_limit if repo_daily_limit is not None else "unknown"
-            lines.extend(
-                [
-                    "- What happened: this source repo already reached its per-repo Codex dispatch cap for today.",
-                    f"- Current limit: `{limit}` dispatch(es) per UTC day from service metadata.",
-                    "- Retry: wait until the next UTC day, or raise the service `repo_daily_limit` and apply `sre:autofix-approved` again.",
-                ]
-            )
-        elif reason == "autofix disabled":
-            lines.append("- What happened: service metadata does not opt this service into Codex autofix.")
-        elif reason == "source repo missing":
-            lines.append(
-                "- What happened: service metadata does not include a source repo to dispatch the workflow into."
-            )
-        elif reason == "unknown service":
-            lines.append("- What happened: the incident did not match an enabled service metadata entry.")
-        elif reason == "no matching incident state":
-            lines.extend(
-                [
-                    "- What happened: the GitHub issue could not be matched to local SRE SQLite state on the NAS.",
-                    "- Retry: wait for a fresh incident update, or recreate the issue through the SRE incident flow.",
-                ]
-            )
-        elif reason == "service metadata missing":
-            lines.append("- What happened: the issue maps to a service that is no longer present in SRE metadata.")
-        elif reason == "dispatch error":
-            lines.append("- What happened: the agent attempted to dispatch the GitHub workflow and the call failed.")
-        else:
-            lines.append("- What happened: a safety gate prevented the Codex workflow from starting.")
-
-        if detail:
-            lines.append(f"- Error detail: `{detail}`")
-        lines.append("- Result: no Codex workflow was triggered.")
-        return agent_comment("\n".join(lines))
-
-    def _autofix_wait_status(self, service: ServiceMetadata) -> dict[str, Any]:
-        if service.unknown:
-            return {"attempted": False, "reason": "unknown service"}
-        if not service.autofix:
-            return {"attempted": False, "reason": "autofix disabled"}
-        if not service.source_repo:
-            return {"attempted": False, "reason": "source repo missing"}
-        return {
-            "attempted": False,
-            "reason": "autofix approval required",
-            "approval_label": AUTOFIX_APPROVED_LABEL,
-        }
-
-    def _autofix_eligible(self, service: ServiceMetadata) -> bool:
-        return not service.unknown and service.autofix and bool(service.source_repo)
-
     def _ensure_service_labels(self, service: ServiceMetadata, labels: tuple[str, ...] | list[str]) -> None:
         self._ensure_labels(service.issue_repo, labels)
-        if self._autofix_eligible(service):
-            self._ensure_autofix_labels([service.issue_repo])
 
     def _notify_issue_created(
         self,
@@ -864,18 +467,6 @@ class SREService:
         if not self.config.issue_notifications_enabled or self.issue_notifier is None:
             return
 
-        approval_action = None
-        if self.config.phone_approvals_enabled and self._autofix_eligible(service):
-            token = self.state.create_phone_approval_token(
-                fingerprint=state_key,
-                service_name=service.name,
-                issue_repo=issue.repo,
-                issue_number=issue.number,
-                issue_url=issue.url,
-                now=now,
-            )
-            approval_action = make_approval_action(token)
-
         try:
             self.issue_notifier.send_issue_created(
                 service=service,
@@ -883,22 +474,13 @@ class SREService:
                 analysis=analysis,
                 issue=issue,
                 sanitized_line=sanitized_line,
-                approval_action=approval_action,
             )
         except Exception:
             LOGGER.exception("Failed to send SRE issue notification")
 
-    def _autofix_issue_repos(self, catalog: ServiceCatalog) -> list[str]:
-        return sorted({service.issue_repo for service in catalog.services if service.sre_enabled and service.autofix})
-
-    def _ensure_autofix_labels(self, repos: list[str]) -> None:
-        for repo in repos:
-            self._ensure_labels(repo, tuple(AUTOFIX_LABELS))
-
     def _ensure_labels(self, repo: str, labels: tuple[str, ...] | list[str]) -> None:
         for label in labels:
-            color, description = AUTOFIX_LABELS.get(label, ("ededed", "Homelab SRE"))
-            self.github.ensure_label(repo=repo, name=label, color=color, description=description)
+            self.github.ensure_label(repo=repo, name=label, color="ededed", description="Homelab SRE")
 
     def _observe_lifecycle(
         self, *, family_type: str, fingerprint: str, service: ServiceMetadata, line: str, now: datetime
@@ -1034,11 +616,12 @@ def issue_body(
             f"- Deploy repo: `{service.deploy_repo}`",
             f"- Deploy path: `{service.deploy_path or 'unknown'}`",
             f"- Runbook: {service.runbook_url or 'none'}",
-            f"- Codex autofix: `{service.autofix}`",
-            f"- Autofix approval label: `{AUTOFIX_APPROVED_LABEL}`"
-            if service.autofix
-            else "- Autofix approval label: `not enabled`",
             f"- SRE dry run: `{dry_run}`",
+            "",
+            "## Triage",
+            "",
+            "homelab-incident-worker triages this family and records each step on the SRE agent's /incidents page.",
+            "This issue closes automatically once a fix is deployed and the error stays quiet.",
             "",
             "## Expected Fix Discipline",
             "",
@@ -1188,10 +771,6 @@ def recurrence_summary_lines(recurrence: RecurrenceSummary) -> str:
             f"- Likelihood next 14 days: `{recurrence.likelihood}`",
         ]
     )
-
-
-def dispatch_fingerprint(state_key: str) -> str:
-    return hashlib.sha256(state_key.encode("utf-8")).hexdigest()[:16]
 
 
 def limit_bytes(value: str, max_bytes: int) -> str:

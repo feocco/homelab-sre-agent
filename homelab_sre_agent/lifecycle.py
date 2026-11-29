@@ -171,18 +171,18 @@ class LifecycleStore:
     def get(self, family_type: str, fingerprint: str) -> Lifecycle | None:
         with self._lock:
             row = self.connection.execute(
-                "SELECT * FROM incident_lifecycle WHERE family_type = ? AND fingerprint = ?",
+                LIFECYCLE_SELECT + " WHERE l.family_type = ? AND l.fingerprint = ?",
                 (family_type, fingerprint),
             ).fetchone()
         return lifecycle_from_row(row)
 
     def list(self, *, states: tuple[str, ...] | None = None, limit: int = 500) -> list[Lifecycle]:
-        query = "SELECT * FROM incident_lifecycle"
+        query = LIFECYCLE_SELECT
         params: list[Any] = []
         if states:
-            query += f" WHERE state IN ({','.join('?' for _ in states)})"
+            query += f" WHERE l.state IN ({','.join('?' for _ in states)})"
             params.extend(states)
-        query += " ORDER BY state_changed_at DESC LIMIT ?"
+        query += " ORDER BY l.state_changed_at DESC LIMIT ?"
         params.append(max(1, min(limit, 5000)))
         with self._lock:
             rows = self.connection.execute(query, params).fetchall()
@@ -457,6 +457,14 @@ class LifecycleStore:
         )
 
 
+LIFECYCLE_SELECT = """
+    SELECT l.*, i.issue_repo AS legacy_issue_repo, i.issue_number AS legacy_issue_number,
+      i.issue_url AS legacy_issue_url
+    FROM incident_lifecycle l
+    LEFT JOIN incidents i ON l.family_type = 'incident' AND i.fingerprint = l.fingerprint
+"""
+
+
 def lifecycle_from_row(row: sqlite3.Row | None) -> Lifecycle | None:
     if row is None:
         return None
@@ -470,8 +478,22 @@ def lifecycle_from_row(row: sqlite3.Row | None) -> Lifecycle | None:
         reason=row["reason"],
         state_changed_at=str(row["state_changed_at"]),
         quiet_hours=int(row["quiet_hours"]) if row["quiet_hours"] is not None else None,
-        links=json.loads(row["links_json"] or "{}"),
+        links=links_with_legacy_issue(row),
     )
+
+
+def links_with_legacy_issue(row: sqlite3.Row) -> dict[str, Any]:
+    """Families recorded before the lifecycle keep their GitHub issue in the
+    incidents table; read it from there instead of rewriting stored rows."""
+    links = json.loads(row["links_json"] or "{}")
+    keys = row.keys()
+    if "issue_url" not in links and "legacy_issue_url" in keys and row["legacy_issue_url"]:
+        links["issue_url"] = row["legacy_issue_url"]
+        if row["legacy_issue_number"] is not None:
+            links["issue_number"] = int(row["legacy_issue_number"])
+        if row["legacy_issue_repo"]:
+            links["issue_repo"] = row["legacy_issue_repo"]
+    return links
 
 
 def transition_from_row(row: sqlite3.Row) -> Transition:
@@ -506,6 +528,9 @@ def clean_title(line: str, limit: int = 120) -> str:
     """A readable family title: the log line without leading timestamps, pids,
     or box-drawing characters from rich tracebacks."""
     text = line.strip()
+    dependency = re.match(r"^([\w.-]+ dependency: )(.*)$", text, flags=re.S)
+    if dependency:
+        return dependency.group(1) + clean_title(dependency.group(2), limit=limit - len(dependency.group(1)))
     prefix = re.compile(r"^(?:" + "|".join(_TITLE_PREFIXES) + r")\s*")
     for _ in range(4):
         stripped = prefix.sub("", text)

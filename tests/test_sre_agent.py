@@ -3,7 +3,6 @@ from __future__ import annotations
 import base64
 import json
 import os
-import re
 import tempfile
 import threading
 import time
@@ -27,18 +26,11 @@ from homelab_sre_agent.github import (
 )
 from homelab_sre_agent.metadata import load_catalog
 from homelab_sre_agent.notifications import (
-    PHONE_APPROVAL_TOKEN_TTL_SECONDS,
-    SRE_APPROVE_ACTION_PREFIX,
     IssueNotifier,
 )
 from homelab_sre_agent.redact import redact_text
 from homelab_sre_agent.server import SREServer
 from homelab_sre_agent.service import (
-    AUTOFIX_APPROVED_LABEL,
-    AUTOFIX_BLOCKED_LABEL,
-    AUTOFIX_PENDING_LABEL,
-    AUTOFIX_STARTED_LABEL,
-    HUMAN_INVESTIGATING_LABEL,
     SRE_LABEL,
     Incident,
     SREService,
@@ -108,37 +100,6 @@ class FakeGitHub(GitHubClient):
             return IssueResult(repo=repo, number=issue.number, url=issue.url)
         return None
 
-    def list_open_issues_with_label(self, *, repo: str, label: str) -> list[GitHubIssue]:
-        return [issue for issue in self.issues.values() if issue.repo == repo and label in issue.labels]
-
-    def add_issue_labels(self, *, repo: str, issue_number: int, labels: list[str]) -> None:
-        key = (repo, issue_number)
-        issue = self.issues[key]
-        self.issues[key] = GitHubIssue(
-            repo=issue.repo,
-            number=issue.number,
-            url=issue.url,
-            title=issue.title,
-            labels=tuple(sorted(set(issue.labels).union(labels))),
-        )
-        self.dry_run_actions.append(
-            {"action": "add_issue_labels", "repo": repo, "issue_number": issue_number, "labels": labels}
-        )
-
-    def remove_issue_label(self, *, repo: str, issue_number: int, label: str) -> None:
-        key = (repo, issue_number)
-        issue = self.issues[key]
-        self.issues[key] = GitHubIssue(
-            repo=issue.repo,
-            number=issue.number,
-            url=issue.url,
-            title=issue.title,
-            labels=tuple(item for item in issue.labels if item != label),
-        )
-        self.dry_run_actions.append(
-            {"action": "remove_issue_label", "repo": repo, "issue_number": issue_number, "label": label}
-        )
-
     def ensure_label(self, *, repo: str, name: str, color: str, description: str) -> None:
         self.ensured_labels.append((repo, name))
 
@@ -163,40 +124,14 @@ class FailingNotifier:
         raise RuntimeError("notification path unavailable")
 
 
-class FakeDiagnosticPublisher:
-    def __init__(self) -> None:
-        self.uploads = []
-        self.urls = []
-
-    def upload(self, *, service, issue, state_key, diagnostic_reference, recurrence, now):
-        key = f"diagnostics/{service.name}/issue-{issue.number}/{len(self.uploads) + 1}.json"
-        self.uploads.append((service.name, issue.number, state_key, diagnostic_reference, recurrence.total_count, key))
-        return key
-
-    def presign(self, object_key):
-        self.urls.append(object_key)
-        return f"https://diagnostics.example/{object_key}?signature=short-lived"
-
-
-class FailingDiagnosticPublisher:
-    def upload(self, *, service, issue, state_key, diagnostic_reference, recurrence, now):
-        raise RuntimeError("s3 unavailable")
-
-    def presign(self, object_key):
-        raise AssertionError("presign should not run without an uploaded object key")
-
-
 def make_config(
     path: Path,
     *,
     dry_run: bool = True,
     episode_window_seconds: int = 120,
-    investigation_cooldown_seconds: int = 86400,
     issue_comment_cooldown_seconds: int = 3600,
     operational_notification_cooldown_seconds: int = 3600,
     issue_notifications_enabled: bool = False,
-    phone_approvals_enabled: bool = False,
-    codex_global_daily_limit: int = 3,
 ) -> Config:
     return Config(
         state_path=path / "state.sqlite3",
@@ -216,19 +151,9 @@ def make_config(
         docker_log_lookback_seconds=600,
         episode_window_seconds=episode_window_seconds,
         diagnostic_max_bytes=1_000_000,
-        investigation_cooldown_seconds=investigation_cooldown_seconds,
         issue_comment_cooldown_seconds=issue_comment_cooldown_seconds,
         operational_notification_cooldown_seconds=operational_notification_cooldown_seconds,
-        codex_global_daily_limit=codex_global_daily_limit,
-        approval_poll_seconds=300,
         issue_notifications_enabled=issue_notifications_enabled,
-        phone_approvals_enabled=phone_approvals_enabled,
-        diagnostic_publish_enabled=False,
-        diagnostic_s3_bucket=None,
-        diagnostic_s3_region=None,
-        diagnostic_s3_prefix="diagnostics",
-        diagnostic_url_ttl_seconds=3600,
-        diagnostic_retention_days=14,
         service_host="127.0.0.1",
         service_port=8094,
         http_timeout_seconds=10,
@@ -312,7 +237,7 @@ services:
         self.assertIn("/openapi.json", body)
         self.assertIn("/v1/incidents", body)
         self.assertIn("Authorization: Bearer", body)
-        self.assertIn("repository_dispatch", body)
+        self.assertIn("/v1/worker/incidents", body)
 
     def test_openapi_route_returns_openapi_31_json(self) -> None:
         base_url = self.start_server()
@@ -428,11 +353,6 @@ class ConfigTests(TestCase):
         self.assertEqual(config.github_auth_mode, "app")
         self.assertEqual(config.github_app_private_key, "private-key")
 
-    def test_runtime_dependencies_include_diagnostic_publisher_dependencies(self) -> None:
-        requirements = Path("requirements.txt").read_text(encoding="utf-8")
-
-        self.assertRegex(requirements, re.compile(r"^boto3[<>=]", re.MULTILINE))
-
     def test_github_app_auth_requires_complete_config_when_not_dry_run(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             config = make_config(Path(tmp), dry_run=False)
@@ -484,24 +404,6 @@ class GitHubAppAuthTests(TestCase):
         self.assertEqual(auth.requests, ["jwt-1779000000", "jwt-1779003400"])
 
 
-class GitHubClientTests(TestCase):
-    def test_repository_dispatch_rejects_more_than_ten_payload_properties_in_dry_run(self) -> None:
-        github = GitHubClient(token=None, api_url="https://api.github.com", dry_run=True, timeout_seconds=10)
-        client_payload = {f"key_{index}": index for index in range(11)}
-
-        with self.assertRaisesRegex(
-            ValueError,
-            "GitHub repository_dispatch client_payload allows at most 10 top-level properties",
-        ):
-            github.repository_dispatch(
-                repo="feocco/plant-monitor",
-                event_type="homelab-sre-investigate",
-                client_payload=client_payload,
-            )
-
-        self.assertEqual(github.dry_run_actions, [])
-
-
 class ServiceTests(TestCase):
     def make_service(
         self,
@@ -509,16 +411,12 @@ class ServiceTests(TestCase):
         *,
         logs: str = "ERROR token=abc failed",
         episode_window_seconds: int = 120,
-        investigation_cooldown_seconds: int = 86400,
         issue_comment_cooldown_seconds: int = 3600,
         operational_notification_cooldown_seconds: int = 3600,
         github: GitHubT | None = None,
         issue_notifier=None,
         issue_notifications_enabled: bool = False,
-        phone_approvals_enabled: bool = False,
-        codex_global_daily_limit: int = 3,
         now_func=None,
-        diagnostic_publisher=None,
     ) -> tuple[tempfile.TemporaryDirectory[str], SREService, GitHubT]:
         tmp = tempfile.TemporaryDirectory()
         path = Path(tmp.name)
@@ -526,12 +424,9 @@ class ServiceTests(TestCase):
         config = make_config(
             path,
             episode_window_seconds=episode_window_seconds,
-            investigation_cooldown_seconds=investigation_cooldown_seconds,
             issue_comment_cooldown_seconds=issue_comment_cooldown_seconds,
             operational_notification_cooldown_seconds=operational_notification_cooldown_seconds,
             issue_notifications_enabled=issue_notifications_enabled,
-            phone_approvals_enabled=phone_approvals_enabled,
-            codex_global_daily_limit=codex_global_daily_limit,
         )
         catalog = load_catalog(config.service_metadata_path, default_issue_repo=config.default_issue_repo)
         if github is None:
@@ -547,7 +442,6 @@ class ServiceTests(TestCase):
             logs=FakeLogs(logs),
             issue_notifier=issue_notifier,
             now_func=now_func,
-            diagnostic_publisher=diagnostic_publisher,
         )
         return tmp, service, github
 
@@ -747,140 +641,7 @@ services:
         self.assertEqual(result["issue"]["number"], 99)
         self.assertNotIn("create_issue", [action["action"] for action in github.dry_run_actions])
 
-    def test_autofix_requires_approval_and_poll_dispatches(self) -> None:
-        github = FakeGitHub()
-        tmp, service, github = self.make_service(
-            """
-services:
-  plant-monitor:
-    containers: [plant-monitor]
-    source:
-      repo: feocco/plant-monitor
-    sre:
-      enabled: true
-      autofix: true
-      repo_daily_limit: 1
-""",
-            episode_window_seconds=0,
-            investigation_cooldown_seconds=0,
-            github=github,
-        )
-        self.addCleanup(tmp.cleanup)
-
-        result = service.handle_incident(payload(fingerprint="fingerprint-one"))
-        issue_key = ("feocco/plant-monitor", result["issue"]["number"])
-
-        self.assertEqual(result["dispatch"]["reason"], "autofix approval required")
-        self.assertNotIn(AUTOFIX_PENDING_LABEL, github.issues[issue_key].labels)
-        self.assertNotIn("repository_dispatch", [action["action"] for action in github.dry_run_actions])
-
-        github.add_issue_labels(repo=issue_key[0], issue_number=issue_key[1], labels=[AUTOFIX_APPROVED_LABEL])
-        poll_result = service.poll_autofix_approvals()
-
-        self.assertEqual(poll_result["processed"], 1)
-        self.assertIn("repository_dispatch", [action["action"] for action in github.dry_run_actions])
-        self.assertNotIn(AUTOFIX_STARTED_LABEL, github.issues[issue_key].labels)
-        self.assertNotIn(AUTOFIX_APPROVED_LABEL, github.issues[issue_key].labels)
-        self.assertNotIn(AUTOFIX_PENDING_LABEL, github.issues[issue_key].labels)
-        self.assertIn("sent `repository_dispatch`", github.dry_run_actions[-1]["body"])
-        self.assertIn("**homelab-sre-agent**", github.dry_run_actions[-1]["body"])
-
-    def test_incident_time_diagnostic_upload_is_presigned_at_autofix_dispatch(self) -> None:
-        clock = FakeClock()
-        github = FakeGitHub()
-        publisher = FakeDiagnosticPublisher()
-        tmp, service, github = self.make_service(
-            """
-services:
-  plant-monitor:
-    containers: [plant-monitor]
-    source:
-      repo: feocco/plant-monitor
-    sre:
-      enabled: true
-      autofix: true
-      repo_daily_limit: 1
-""",
-            episode_window_seconds=0,
-            investigation_cooldown_seconds=0,
-            github=github,
-            diagnostic_publisher=publisher,
-            now_func=clock.now,
-        )
-        self.addCleanup(tmp.cleanup)
-
-        result = service.handle_incident(payload(fingerprint="fingerprint-one"))
-        issue_key = ("feocco/plant-monitor", result["issue"]["number"])
-        self.assertEqual(len(publisher.uploads), 1)
-        self.assertEqual(publisher.uploads[0][1], result["issue"]["number"])
-        record = service.state.get_incident_by_issue(issue_repo=issue_key[0], issue_number=issue_key[1])
-        self.assertIsNotNone(record)
-        assert record is not None
-        self.assertEqual(record.latest_diagnostic_object_key, publisher.uploads[0][5])
-
-        github.add_issue_labels(repo=issue_key[0], issue_number=issue_key[1], labels=[AUTOFIX_APPROVED_LABEL])
-        service.poll_autofix_approvals()
-
-        dispatch_actions = [action for action in github.dry_run_actions if action["action"] == "repository_dispatch"]
-        self.assertEqual(len(dispatch_actions), 1)
-        client_payload = dispatch_actions[0]["client_payload"]
-        self.assertLessEqual(len(client_payload), 10)
-        self.assertEqual(
-            set(client_payload),
-            {
-                "issue_number",
-                "issue_url",
-                "fingerprint",
-                "state_fingerprint",
-                "service_name",
-                "container_name",
-                "deployment_repo",
-                "deployment_path",
-                "diagnostic",
-            },
-        )
-        diagnostic = client_payload["diagnostic"]
-        self.assertEqual(
-            diagnostic["url"],
-            f"https://diagnostics.example/{publisher.uploads[0][5]}?signature=short-lived",
-        )
-        self.assertTrue(diagnostic["reference"].startswith("/nas/diagnostics/plant-monitor/"))
-        self.assertEqual(diagnostic["diagnostic_uploaded_at"], "2026-05-09T05:00:00+00:00")
-        self.assertEqual(diagnostic["diagnostic_expires_at"], "2026-05-23T05:00:00+00:00")
-        self.assertEqual(publisher.urls, [publisher.uploads[0][5]])
-
-    def test_diagnostic_upload_failure_does_not_block_issue_or_dispatch(self) -> None:
-        github = FakeGitHub()
-        tmp, service, github = self.make_service(
-            """
-services:
-  plant-monitor:
-    containers: [plant-monitor]
-    source:
-      repo: feocco/plant-monitor
-    sre:
-      enabled: true
-      autofix: true
-      repo_daily_limit: 1
-""",
-            episode_window_seconds=0,
-            investigation_cooldown_seconds=0,
-            github=github,
-            diagnostic_publisher=FailingDiagnosticPublisher(),
-        )
-        self.addCleanup(tmp.cleanup)
-
-        result = service.handle_incident(payload(fingerprint="fingerprint-one"))
-        issue_key = ("feocco/plant-monitor", result["issue"]["number"])
-        github.add_issue_labels(repo=issue_key[0], issue_number=issue_key[1], labels=[AUTOFIX_APPROVED_LABEL])
-        service.poll_autofix_approvals()
-
-        dispatch_actions = [action for action in github.dry_run_actions if action["action"] == "repository_dispatch"]
-        self.assertEqual(len(dispatch_actions), 1)
-        client_payload = dispatch_actions[0]["client_payload"]
-        self.assertNotIn("diagnostic", client_payload)
-
-    def test_new_issue_sends_phone_notification_with_approval_button(self) -> None:
+    def test_new_issue_sends_phone_notification_with_issue_link(self) -> None:
         github = FakeGitHub()
         fake_notifier = FakeNotifier()
         tmp, service, github = self.make_service(
@@ -897,7 +658,6 @@ services:
             github=github,
             issue_notifier=IssueNotifier(fake_notifier.notify),
             issue_notifications_enabled=True,
-            phone_approvals_enabled=True,
         )
         self.addCleanup(tmp.cleanup)
 
@@ -912,8 +672,8 @@ services:
         buttons = kwargs["buttons"]
         self.assertEqual(buttons[0]["title"], "Open issue")
         self.assertEqual(buttons[0]["action"], "URI")
-        self.assertEqual(buttons[1]["title"], "Approve autofix")
-        self.assertTrue(buttons[1]["action"].startswith(f"{SRE_APPROVE_ACTION_PREFIX}::"))
+        self.assertEqual(len(buttons), 1)
+        self.assertNotIn("Autofix", message)
 
     def test_duplicate_issue_update_does_not_resend_phone_notification(self) -> None:
         fake_notifier = FakeNotifier()
@@ -1100,216 +860,6 @@ services:
         self.assertIn("Home Assistant cloud endpoint is unavailable.", result["route"]["reason"])
         self.assertEqual(github.dry_run_actions, [])
         self.assertEqual(len(fake_notifier.calls), 1)
-
-    def test_non_autofix_issue_notification_only_opens_issue(self) -> None:
-        fake_notifier = FakeNotifier()
-        tmp, service, _github = self.make_service(
-            """
-services:
-  plant-monitor:
-    containers: [plant-monitor]
-    source:
-      repo: feocco/plant-monitor
-    sre:
-      enabled: true
-""",
-            issue_notifier=IssueNotifier(fake_notifier.notify),
-            issue_notifications_enabled=True,
-            phone_approvals_enabled=True,
-        )
-        self.addCleanup(tmp.cleanup)
-
-        service.handle_incident(payload())
-
-        buttons = fake_notifier.calls[0][2]["buttons"]
-        self.assertEqual([button["title"] for button in buttons], ["Open issue"])
-
-    def test_phone_approval_adds_label_and_comment(self) -> None:
-        github = FakeGitHub()
-        fake_notifier = FakeNotifier()
-        tmp, service, github = self.make_service(
-            """
-services:
-  plant-monitor:
-    containers: [plant-monitor]
-    source:
-      repo: feocco/plant-monitor
-    sre:
-      enabled: true
-      autofix: true
-""",
-            github=github,
-            issue_notifier=IssueNotifier(fake_notifier.notify),
-            issue_notifications_enabled=True,
-            phone_approvals_enabled=True,
-        )
-        self.addCleanup(tmp.cleanup)
-        result = service.handle_incident(payload())
-        issue_key = ("feocco/plant-monitor", result["issue"]["number"])
-        approval_action = fake_notifier.calls[0][2]["buttons"][1]["action"]
-        token = approval_action.split("::", 1)[1]
-
-        approval_result = service.approve_autofix_from_phone(token)
-
-        self.assertEqual(approval_result["status"], "approved")
-        self.assertIn(AUTOFIX_APPROVED_LABEL, github.issues[issue_key].labels)
-        self.assertEqual(github.dry_run_actions[-1]["action"], "comment_issue")
-        self.assertIn("Autofix approved from the phone notification", github.dry_run_actions[-1]["body"])
-        self.assertIn("**homelab-sre-agent**", github.dry_run_actions[-1]["body"])
-
-        duplicate_result = service.approve_autofix_from_phone(token)
-        self.assertEqual(duplicate_result["status"], "ignored")
-
-    def test_stale_phone_approval_token_is_ignored(self) -> None:
-        github = FakeGitHub()
-        tmp, service, github = self.make_service(
-            """
-services:
-  plant-monitor:
-    containers: [plant-monitor]
-    source:
-      repo: feocco/plant-monitor
-    sre:
-      enabled: true
-      autofix: true
-""",
-            github=github,
-        )
-        self.addCleanup(tmp.cleanup)
-        old = datetime(2026, 5, 1, tzinfo=UTC)
-        token = service.state.create_phone_approval_token(
-            fingerprint="fingerprint",
-            service_name="plant-monitor",
-            issue_repo="feocco/plant-monitor",
-            issue_number=22,
-            issue_url="https://github.com/feocco/plant-monitor/issues/22",
-            now=old,
-        )
-
-        result = service.approve_autofix_from_phone(
-            token,
-            now=old + timedelta(seconds=PHONE_APPROVAL_TOKEN_TTL_SECONDS + 1),
-        )
-
-        self.assertEqual(result["status"], "ignored")
-        self.assertEqual(github.dry_run_actions, [])
-
-        unknown_result = service.approve_autofix_from_phone("not-a-real-token", now=old)
-        self.assertEqual(unknown_result["status"], "ignored")
-        self.assertEqual(github.dry_run_actions, [])
-
-    def test_poll_does_not_reensure_labels_without_approved_issues(self) -> None:
-        github = FakeGitHub()
-        tmp, service, github = self.make_service(
-            """
-services:
-  plant-monitor:
-    containers: [plant-monitor]
-    source:
-      repo: feocco/plant-monitor
-    sre:
-      enabled: true
-      autofix: true
-      repo_daily_limit: 1
-""",
-            github=github,
-        )
-        self.addCleanup(tmp.cleanup)
-
-        service.ensure_autofix_labels()
-        self.assertIn(("feocco/plant-monitor", AUTOFIX_APPROVED_LABEL), github.ensured_labels)
-        self.assertIn(("feocco/plant-monitor", HUMAN_INVESTIGATING_LABEL), github.ensured_labels)
-        self.assertNotIn(("feocco/plant-monitor", AUTOFIX_PENDING_LABEL), github.ensured_labels)
-        self.assertNotIn(("feocco/plant-monitor", AUTOFIX_STARTED_LABEL), github.ensured_labels)
-        self.assertNotIn(("feocco/plant-monitor", AUTOFIX_BLOCKED_LABEL), github.ensured_labels)
-
-        github.ensured_labels.clear()
-        poll_result = service.poll_autofix_approvals()
-
-        self.assertEqual(poll_result["processed"], 0)
-        self.assertEqual(github.ensured_labels, [])
-
-    def test_approved_autofix_obeys_repo_daily_limit(self) -> None:
-        github = FakeGitHub()
-        tmp, service, github = self.make_service(
-            """
-services:
-  plant-monitor:
-    containers: [plant-monitor]
-    source:
-      repo: feocco/plant-monitor
-    sre:
-      enabled: true
-      autofix: true
-      repo_daily_limit: 1
-""",
-            episode_window_seconds=0,
-            investigation_cooldown_seconds=0,
-            github=github,
-        )
-        self.addCleanup(tmp.cleanup)
-
-        first = service.handle_incident(payload(fingerprint="fingerprint-one"))
-        second_payload = payload(fingerprint="fingerprint-two")
-        second_payload["incident"]["severity"] = "WARN"
-        second_payload["incident"]["matched_pattern"] = "WARN"
-        second_payload["incident"]["line"] = "WARN another failure"
-        second = service.handle_incident(second_payload)
-        first_issue_key = ("feocco/plant-monitor", first["issue"]["number"])
-        second_issue_key = ("feocco/plant-monitor", second["issue"]["number"])
-
-        github.add_issue_labels(
-            repo=first_issue_key[0], issue_number=first_issue_key[1], labels=[AUTOFIX_APPROVED_LABEL]
-        )
-        service.poll_autofix_approvals()
-        github.add_issue_labels(
-            repo=second_issue_key[0],
-            issue_number=second_issue_key[1],
-            labels=[AUTOFIX_APPROVED_LABEL],
-        )
-        poll_result = service.poll_autofix_approvals()
-
-        self.assertEqual(poll_result["results"][0]["status"], "blocked")
-        self.assertEqual(poll_result["results"][0]["reason"], "repo daily limit")
-        self.assertNotIn(AUTOFIX_BLOCKED_LABEL, github.issues[second_issue_key].labels)
-        self.assertNotIn(AUTOFIX_APPROVED_LABEL, github.issues[second_issue_key].labels)
-        self.assertIn("per-repo Codex dispatch cap", github.dry_run_actions[-1]["body"])
-        self.assertIn("**homelab-sre-agent**", github.dry_run_actions[-1]["body"])
-
-    def test_approved_autofix_obeys_global_daily_limit_with_explanatory_comment(self) -> None:
-        github = FakeGitHub()
-        tmp, service, github = self.make_service(
-            """
-services:
-  plant-monitor:
-    containers: [plant-monitor]
-    source:
-      repo: feocco/plant-monitor
-    sre:
-      enabled: true
-      autofix: true
-      repo_daily_limit: 5
-""",
-            episode_window_seconds=0,
-            investigation_cooldown_seconds=0,
-            codex_global_daily_limit=0,
-            github=github,
-        )
-        self.addCleanup(tmp.cleanup)
-
-        result = service.handle_incident(payload(fingerprint="fingerprint-one"))
-        issue_key = ("feocco/plant-monitor", result["issue"]["number"])
-        github.add_issue_labels(repo=issue_key[0], issue_number=issue_key[1], labels=[AUTOFIX_APPROVED_LABEL])
-
-        poll_result = service.poll_autofix_approvals()
-
-        self.assertEqual(poll_result["results"][0]["status"], "blocked")
-        self.assertEqual(poll_result["results"][0]["reason"], "global daily limit")
-        self.assertNotIn(AUTOFIX_BLOCKED_LABEL, github.issues[issue_key].labels)
-        self.assertNotIn(AUTOFIX_APPROVED_LABEL, github.issues[issue_key].labels)
-        self.assertIn("global Codex dispatch cap", github.dry_run_actions[-1]["body"])
-        self.assertIn("SRE_CODEX_GLOBAL_DAILY_LIMIT", github.dry_run_actions[-1]["body"])
-        self.assertIn("**homelab-sre-agent**", github.dry_run_actions[-1]["body"])
 
     def test_issue_body_uses_summary_and_local_diagnostic_reference(self) -> None:
         tmp, service, github = self.make_service(

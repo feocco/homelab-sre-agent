@@ -47,4 +47,4 @@ family state, follow the encoded family URL and require HTTP 200 detail HTML.
 
 The verification helper starts with empty SQLite state, so the dashboard has no
 family row until incident intake succeeds. The dashboard must remain read-only.
-Do not add approval, retry, issue creation, or metadata mutation controls.
+Do not add mutation controls; state changes go through the worker API.

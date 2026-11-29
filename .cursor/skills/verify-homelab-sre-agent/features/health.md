@@ -26,5 +26,5 @@ The expected end state is HTTP 200 with `{"ok": true, "dry_run": false}`.
 ## Gotchas
 
 Health proves that the HTTP process answers with the expected configuration. It
-does not prove incident intake, SQLite writes, or GitHub dispatch. Use the full
+does not prove incident intake, SQLite writes, or the triage handoff. Use the full
 `run` command for those effects.

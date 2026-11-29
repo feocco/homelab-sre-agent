@@ -25,25 +25,17 @@ class Config:
     docker_log_lookback_seconds: int
     episode_window_seconds: int
     diagnostic_max_bytes: int
-    investigation_cooldown_seconds: int
     issue_comment_cooldown_seconds: int
     operational_notification_cooldown_seconds: int
-    codex_global_daily_limit: int
-    approval_poll_seconds: int
     issue_notifications_enabled: bool
-    phone_approvals_enabled: bool
-    diagnostic_publish_enabled: bool
-    diagnostic_s3_bucket: str | None
-    diagnostic_s3_region: str | None
-    diagnostic_s3_prefix: str
-    diagnostic_url_ttl_seconds: int
-    diagnostic_retention_days: int
     service_host: str
     service_port: int
     http_timeout_seconds: float
     log_level: str
     worker_token: str | None = None
     lifecycle_sweep_seconds: int = 900
+    incident_worker_url: str | None = None
+    suppressions_path: Path | None = None
 
     @classmethod
     def from_env(cls) -> Config:
@@ -67,26 +59,17 @@ class Config:
             docker_log_lookback_seconds=parse_int("SRE_DOCKER_LOG_LOOKBACK_SECONDS", 600),
             episode_window_seconds=parse_int("SRE_EPISODE_WINDOW_SECONDS", 120),
             diagnostic_max_bytes=parse_int("SRE_DIAGNOSTIC_MAX_BYTES", 1_000_000),
-            investigation_cooldown_seconds=parse_int("SRE_INVESTIGATION_COOLDOWN_SECONDS", 86400),
             issue_comment_cooldown_seconds=parse_int("SRE_ISSUE_COMMENT_COOLDOWN_SECONDS", 3600),
             operational_notification_cooldown_seconds=parse_int("SRE_OPERATIONAL_NOTIFICATION_COOLDOWN_SECONDS", 3600),
-            codex_global_daily_limit=parse_int("SRE_CODEX_GLOBAL_DAILY_LIMIT", 3),
-            approval_poll_seconds=parse_int("SRE_APPROVAL_POLL_SECONDS", 300),
             issue_notifications_enabled=parse_bool(os.environ.get("SRE_ISSUE_NOTIFICATIONS_ENABLED"), False),
-            phone_approvals_enabled=parse_bool(os.environ.get("SRE_PHONE_APPROVALS_ENABLED"), False),
-            diagnostic_publish_enabled=parse_bool(os.environ.get("SRE_DIAGNOSTIC_PUBLISH_ENABLED"), False),
-            diagnostic_s3_bucket=optional(os.environ.get("SRE_DIAGNOSTIC_S3_BUCKET")),
-            diagnostic_s3_region=optional(os.environ.get("SRE_DIAGNOSTIC_S3_REGION")),
-            diagnostic_s3_prefix=os.environ.get("SRE_DIAGNOSTIC_S3_PREFIX", "diagnostics").strip().strip("/")
-            or "diagnostics",
-            diagnostic_url_ttl_seconds=parse_int("SRE_DIAGNOSTIC_URL_TTL_SECONDS", 3600),
-            diagnostic_retention_days=parse_int("SRE_DIAGNOSTIC_RETENTION_DAYS", 14),
             service_host=os.environ.get("SERVICE_HOST", "0.0.0.0"),
             service_port=parse_int("SERVICE_PORT", 8094),
             http_timeout_seconds=float(os.environ.get("SRE_HTTP_TIMEOUT_SECONDS", "10")),
             log_level=os.environ.get("LOG_LEVEL", "INFO"),
             worker_token=optional(os.environ.get("SRE_WORKER_TOKEN")),
             lifecycle_sweep_seconds=parse_int("SRE_LIFECYCLE_SWEEP_SECONDS", 900),
+            incident_worker_url=optional(os.environ.get("SRE_INCIDENT_WORKER_URL")),
+            suppressions_path=Path(os.environ.get("SRE_SUPPRESSIONS_PATH", "/app/config/suppressions.yaml")),
         )
 
 

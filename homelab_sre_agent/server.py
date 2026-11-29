@@ -244,8 +244,8 @@ def docs_page(config: Config) -> str:
   <h1>homelab-sre-agent API docs</h1>
   <p>
     This service receives structured incidents from <code>homelab-log-watcher</code>,
-    records local diagnostic bundles, manages issue state, and can dispatch
-    Codex workflows with GitHub <code>repository_dispatch</code> after approval.
+    records local diagnostic bundles, tracks each error family through the triage
+    lifecycle, and hands new or reopened families to <code>homelab-incident-worker</code>.
   </p>
   <p>
     Machine-readable schema: <a href="/openapi.json"><code>/openapi.json</code></a>.
@@ -265,7 +265,7 @@ def docs_page(config: Config) -> str:
     <p>{auth_text}</p>
     <p>
       Successful responses report the incident outcome, linked issue details,
-      local diagnostic bundle reference, and any autofix dispatch status.
+      local diagnostic bundle reference, and lifecycle state.
     </p>
   </section>
 
@@ -279,10 +279,11 @@ def docs_page(config: Config) -> str:
     <p>HTML detail view for one incident family. Supply <code>type</code> and <code>fingerprint</code> query parameters.</p>
   </section>
 
-  <h2>Non-HTTP workflow actions</h2>
+  <h2>Worker API</h2>
   <p>
-    Phone approval handling and Codex dispatch are internal workflows, not public HTTP endpoints.
-    Diagnostic bundles are written locally and may also be published to object storage when configured.
+    <code>/v1/worker/incidents</code> lists, reads and transitions incident families for
+    <code>homelab-incident-worker</code>. It needs the worker bearer token.
+    Diagnostic bundles stay local.
   </p>
 </body>
 </html>

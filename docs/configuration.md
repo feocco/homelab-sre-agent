@@ -29,9 +29,11 @@ This private app repo should keep only examples and the code contract.
   `SRE_ISSUE_COMMENT_COOLDOWN_SECONDS`.
 - Bundles repeated operational notifications into at most one phone notification
   per `SRE_OPERATIONAL_NOTIFICATION_COOLDOWN_SECONDS`.
-- Keeps autofix dispatch disabled unless service metadata sets `sre.autofix:
-  true` and an issue receives the `sre:autofix-approved` label.
-- Polls GitHub for approved SRE issues every `SRE_APPROVAL_POLL_SECONDS`.
+- Hands new and reopened families to the incident worker at
+  `SRE_INCIDENT_WORKER_URL`, authenticated with `SRE_WORKER_TOKEN`.
+- Closes verifying families after their quiet window, checked every
+  `SRE_LIFECYCLE_SWEEP_SECONDS`.
+- Skips lines that match an active entry in `SRE_SUPPRESSIONS_PATH`.
 - Serves a read-only incident dashboard at `/incidents` on the same HTTP
   service. Keep this route on the private homelab path.
 
@@ -45,13 +47,12 @@ SRE_DIAGNOSTIC_REFERENCE_ROOT=/volume1/docker/homelab-config/homelab-sre-agent/d
 SRE_DEFAULT_ISSUE_REPO=feocco/homelab-config
 SRE_DRY_RUN=false
 SRE_DOCKER_LOG_TAIL=200
-SRE_INVESTIGATION_COOLDOWN_SECONDS=86400
 SRE_ISSUE_COMMENT_COOLDOWN_SECONDS=3600
 SRE_OPERATIONAL_NOTIFICATION_COOLDOWN_SECONDS=3600
-SRE_CODEX_GLOBAL_DAILY_LIMIT=5
-SRE_APPROVAL_POLL_SECONDS=120
-SRE_ISSUE_NOTIFICATIONS_ENABLED=true
-SRE_PHONE_APPROVALS_ENABLED=true
+SRE_ISSUE_NOTIFICATIONS_ENABLED=false
+SRE_INCIDENT_WORKER_URL=http://homelab-incident-worker:8095
+SRE_LIFECYCLE_SWEEP_SECONDS=900
+SRE_SUPPRESSIONS_PATH=/app/config/suppressions.yaml
 SRE_HTTP_TIMEOUT_SECONDS=10
 GITHUB_AUTH_MODE=app
 GITHUB_APP_ID=<app-id>
@@ -66,65 +67,21 @@ LOG_LEVEL=INFO
 ## Dashboard Route
 
 The dashboard is built into the SRE agent and reads the same SQLite state as the
-incident coordinator. It is intentionally read-only: no approval, retry, issue
-creation, or routing metadata actions are exposed from the UI.
+incident coordinator. It is intentionally read-only: state changes come only through the
+authenticated worker API.
 
 Expose `/incidents` only through the private homelab route used for this
 service. Do not publish it as a public Cloudflare route; it contains redacted
 representative log lines, local diagnostic references, and GitHub issue
 metadata.
 
-## Diagnostic Handoff Variables
-
-```text
-SRE_DIAGNOSTIC_PUBLISH_ENABLED=true
-SRE_DIAGNOSTIC_S3_BUCKET=feocco-homelab-sre-diagnostics-010746654656
-SRE_DIAGNOSTIC_S3_REGION=us-east-1
-SRE_DIAGNOSTIC_S3_PREFIX=diagnostics
-SRE_DIAGNOSTIC_URL_TTL_SECONDS=3600
-SRE_DIAGNOSTIC_RETENTION_DAYS=14
-```
-
-Diagnostic S3 objects are uploaded when a code-fix issue is created or updated.
-The app stores the S3 object key and signs a temporary URL only after autofix is
-approved. Object cleanup belongs to the S3 bucket lifecycle policy; the current
-bucket policy expires diagnostic objects after 14 days.
-`SRE_DIAGNOSTIC_RETENTION_DAYS` should match that lifecycle window so dispatch
-payloads can tell the investigation when the private diagnostic summary is
-expected to expire.
-
-The investigation workflow fetches that pre-signed URL only when the host is
-exactly one of the virtual-hosted names for this bucket. The allowlist lives in
-`homelab_sre_agent/diagnostic_url.py` and is not taken from the dispatch
-payload. Other URLs are rejected. The URL is not written into the workflow
-logs.
-
-## Model Provider
-
-The investigation workflow calls a provider adapter. These variables select
-the provider, the model, and the environment variable that holds the API key.
-The key value stays in that variable or in the GitHub Actions secret passed as
-`model-api-key`. It is not written into the repository.
-
-```text
-SRE_MODEL_PROVIDER=xai
-SRE_MODEL_NAME=grok-4.7
-SRE_MODEL_API_KEY_NAME=XAI_API_KEY
-```
-
-`xai` and `openai` are the built-in providers. Both use their official HTTPS
-chat endpoint. Adding another provider means adding that endpoint in
-`homelab_sre_agent/model_provider.py`. The workflow does not accept an arbitrary
-base URL, so a repository variable cannot redirect the API key.
-
 Required secrets:
 
 ```text
-AWS_ACCESS_KEY_ID
-AWS_SECRET_ACCESS_KEY
 GITHUB_APP_PRIVATE_KEY_B64
 HOMELAB_FUNCTIONS_TOKEN
 SRE_INCIDENT_TOKEN
+SRE_WORKER_TOKEN
 ```
 
 Keep secret values out of git. Upload them through the `homelab-config` secret
@@ -139,7 +96,7 @@ workflow and validate with:
 
 Service metadata can classify dependency failures as operational notify-only
 events. These events still write local diagnostics and recurrence state, but do
-not create a source-repo issue or dispatch autofix.
+not create a source-repo issue.
 
 ```yaml
 services:
@@ -178,19 +135,6 @@ Use this path:
 4. Keep the `pattern` specific enough that unrelated exceptions still become
    code-fix issues.
 
-If the investigation is running in the source repo and determines that routing
-metadata is the right change, it should report the exact YAML to add in
-`homelab-config` instead of opening a source-repo PR that only suppresses the
-error.
-
-The reviewed Auto-PR path uses two labels:
-
-- `sre:metadata-suggested`: the investigation found an operational route and
-  posted exact YAML in the source issue.
-- `sre:metadata-approved`: a human approved opening a `homelab-config` PR from
-  the suggested YAML.
-
-The metadata workflow can also be run manually with an issue repo and issue
-number. It validates the suggestion, updates only the matching service in
-`services/homelab-sre-agent/services.yaml`, skips duplicate rules, and opens a
-reviewed `homelab-config` PR. It does not push directly to `main`.
+The incident worker follows the same rule: it records the family as noise and
+drafts the `homelab-config` change instead of a source-repo PR that only hides
+the error.
