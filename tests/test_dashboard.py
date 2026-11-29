@@ -1,28 +1,44 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
-from http.server import ThreadingHTTPServer
-from pathlib import Path
 import tempfile
 import threading
+from datetime import UTC, datetime, timedelta
+from http.server import ThreadingHTTPServer
+from pathlib import Path
 from unittest import TestCase
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
 from homelab_sre_agent.config import Config
-from homelab_sre_agent.dashboard import DashboardEnrichment, render_family_detail, render_family_from_state, render_index_from_state
+from homelab_sre_agent.dashboard import (
+    DashboardEnrichment,
+    render_family_detail,
+    render_family_from_state,
+    render_index_from_state,
+)
+from homelab_sre_agent.docker_logs import DockerLogCollector
 from homelab_sre_agent.github import GitHubClient, GitHubIssueDetails, GitHubPullRequest
 from homelab_sre_agent.metadata import load_catalog
 from homelab_sre_agent.server import SREServer
 from homelab_sre_agent.service import SREService
 from homelab_sre_agent.state import StateStore
 
+NOW = datetime(2026, 5, 9, 5, 0, tzinfo=UTC)
 
-NOW = datetime(2026, 5, 9, 5, 0, tzinfo=timezone.utc)
 
+class FakeLogs(DockerLogCollector):
+    def __init__(self) -> None:
+        self.docker_client = None
 
-class FakeLogs:
-    def collect_many(self, **kwargs) -> str:
+    def collect_many(
+        self,
+        *,
+        container_names: tuple[str, ...],
+        incident_container_id: str | None,
+        incident_container_name: str,
+        tail: int,
+        since: datetime | None = None,
+    ) -> str:
         return "ERROR failed"
 
 
@@ -229,7 +245,9 @@ class DashboardStateTests(TestCase):
             detail = state.get_dashboard_family(family_type="incident", fingerprint=fingerprint, now=NOW)
             assert detail is not None
 
-            html = render_family_detail(detail, DashboardEnrichment(issue=None, pull_requests=(), expected_branches=(), error=None))
+            html = render_family_detail(
+                detail, DashboardEnrichment(issue=None, pull_requests=(), expected_branches=(), error=None)
+            )
 
             self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html)
             self.assertNotIn("<script>alert(1)</script>", html)
@@ -326,7 +344,9 @@ services:
             httpd = self.serve(service, config)
             port = httpd.server_address[1]
 
-            with urlopen(f"http://127.0.0.1:{port}/incidents/family?type=incident&fingerprint={fingerprint}") as response:
+            with urlopen(
+                f"http://127.0.0.1:{port}/incidents/family?type=incident&fingerprint={fingerprint}"
+            ) as response:
                 body = response.read().decode("utf-8")
 
             self.assertEqual(response.status, 200)

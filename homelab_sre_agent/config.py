@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -44,7 +44,7 @@ class Config:
     log_level: str
 
     @classmethod
-    def from_env(cls) -> "Config":
+    def from_env(cls) -> Config:
         state_path = Path(os.environ.get("SRE_STATE_PATH", "/app/state/sre-agent.sqlite3"))
         diagnostic_dir = Path(os.environ.get("SRE_DIAGNOSTIC_DIR", str(state_path.parent / "diagnostics")))
         return cls(
@@ -75,7 +75,8 @@ class Config:
             diagnostic_publish_enabled=parse_bool(os.environ.get("SRE_DIAGNOSTIC_PUBLISH_ENABLED"), False),
             diagnostic_s3_bucket=optional(os.environ.get("SRE_DIAGNOSTIC_S3_BUCKET")),
             diagnostic_s3_region=optional(os.environ.get("SRE_DIAGNOSTIC_S3_REGION")),
-            diagnostic_s3_prefix=os.environ.get("SRE_DIAGNOSTIC_S3_PREFIX", "diagnostics").strip().strip("/") or "diagnostics",
+            diagnostic_s3_prefix=os.environ.get("SRE_DIAGNOSTIC_S3_PREFIX", "diagnostics").strip().strip("/")
+            or "diagnostics",
             diagnostic_url_ttl_seconds=parse_int("SRE_DIAGNOSTIC_URL_TTL_SECONDS", 3600),
             diagnostic_retention_days=parse_int("SRE_DIAGNOSTIC_RETENTION_DAYS", 14),
             service_host=os.environ.get("SERVICE_HOST", "0.0.0.0"),

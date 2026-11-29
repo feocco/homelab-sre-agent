@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 import hashlib
+from dataclasses import dataclass
 from html import escape
 from typing import Protocol
 from urllib.parse import parse_qs, urlencode
@@ -209,8 +209,8 @@ def render_family_row(family: DashboardFamilySummary) -> str:
     url = "/incidents/family?" + urlencode({"type": family.family_type, "fingerprint": family.fingerprint})
     return (
         "<tr>"
-        f"<td><span class=\"badge {esc(family.family_type)}\">{esc(family.family_type)}</span></td>"
-        f"<td><a class=\"family-link\" href=\"{esc(url)}\">{esc(family_name(family))}</a></td>"
+        f'<td><span class="badge {esc(family.family_type)}">{esc(family.family_type)}</span></td>'
+        f'<td><a class="family-link" href="{esc(url)}">{esc(family_name(family))}</a></td>'
         f"<td>{service_filter_link(family.service_name)}</td>"
         f"<td>{render_count(family)}</td>"
         f"<td>{esc(short_time(family.first_seen_at))}</td>"
@@ -251,14 +251,14 @@ def render_filters(filters: DashboardFilters) -> str:
         f'<label>window <select name="window">{options(("all", "1d", "7d", "14d", "30d"), filters.window)}</select></label>'
         f'<label>service <input name="service" value="{esc(filters.service_name or "")}"></label>'
         f'<label>limit <input name="limit" inputmode="numeric" value="{filters.limit}"></label>'
-        "<button type=\"submit\">Apply</button>"
+        '<button type="submit">Apply</button>'
         "</form>"
     )
 
 
 def render_work_item(family: DashboardFamilySummary, enrichment: DashboardEnrichment) -> str:
     rows = [
-        "<section class=\"panel\">",
+        '<section class="panel">',
         "<h2>Work Item</h2>",
         "<dl>",
         f"<dt>issue</dt><dd>{render_issue_link(family)}</dd>",
@@ -282,14 +282,16 @@ def render_dispatches(detail: DashboardFamilyDetail, enrichment: DashboardEnrich
     rows = [
         '<section class="panel">',
         "<h2>Dispatches</h2>",
-        '<table><thead><tr><th>created</th><th>source repo</th><th>expected branch</th><th>PR</th></tr></thead><tbody>',
+        "<table><thead><tr><th>created</th><th>source repo</th><th>expected branch</th><th>PR</th></tr></thead><tbody>",
     ]
     if not detail.dispatches:
         rows.append('<tr><td colspan="4" class="empty">No dispatches recorded.</td></tr>')
     for dispatch in detail.dispatches:
         branch = ""
         if detail.summary.issue_number is not None:
-            branch = expected_dispatch_branch(issue_number=detail.summary.issue_number, fingerprint=detail.summary.fingerprint)
+            branch = expected_dispatch_branch(
+                issue_number=detail.summary.issue_number, fingerprint=detail.summary.fingerprint
+            )
         pull_request = next((item for item in enrichment.pull_requests if item.repo == dispatch.source_repo), None)
         rows.append(
             "<tr>"
@@ -307,7 +309,7 @@ def render_approvals(detail: DashboardFamilyDetail) -> str:
     rows = [
         '<section class="panel">',
         "<h2>Approvals</h2>",
-        '<table><thead><tr><th>created</th><th>used</th><th>issue</th></tr></thead><tbody>',
+        "<table><thead><tr><th>created</th><th>used</th><th>issue</th></tr></thead><tbody>",
     ]
     if not detail.approvals:
         rows.append('<tr><td colspan="3" class="empty">No approval tokens recorded.</td></tr>')
@@ -327,7 +329,7 @@ def render_observations(detail: DashboardFamilyDetail) -> str:
     rows = [
         '<section class="panel">',
         "<h2>Examples</h2>",
-        '<table><thead><tr><th>seen</th><th>severity</th><th>diagnostic</th><th>line</th></tr></thead><tbody>',
+        "<table><thead><tr><th>seen</th><th>severity</th><th>diagnostic</th><th>line</th></tr></thead><tbody>",
     ]
     if not detail.observations:
         rows.append('<tr><td colspan="4" class="empty">No examples recorded.</td></tr>')

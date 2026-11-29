@@ -1,15 +1,15 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 import argparse
 import json
-from pathlib import Path
 import re
 import sys
-from typing import Any, Iterable
+from collections.abc import Iterable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 import yaml
-
 
 REQUIRED_FIELDS = ("source_issue_url", "service", "dependency", "pattern", "reason", "evidence")
 SUGGESTION_MARKER = "Operational routing metadata suggestion:"
@@ -76,16 +76,13 @@ def apply_routing_metadata(*, services_path: Path, suggestion: RoutingSuggestion
     if not isinstance(service, dict):
         raise RoutingMetadataError(f"unknown service: {suggestion.service}")
 
-    rules = (((service.get("sre") or {}).get("routing") or {}).get("operational_dependencies") or [])
+    rules = ((service.get("sre") or {}).get("routing") or {}).get("operational_dependencies") or []
     if not isinstance(rules, list):
         raise RoutingMetadataError(f"{suggestion.service} operational_dependencies must be a list")
     for rule in rules:
         if not isinstance(rule, dict):
             continue
-        if (
-            rule.get("dependency") == suggestion.dependency
-            and rule.get("pattern") == suggestion.pattern
-        ):
+        if rule.get("dependency") == suggestion.dependency and rule.get("pattern") == suggestion.pattern:
             return ApplyResult(changed=False, message="routing metadata already exists")
 
     updated = _insert_rule(original, suggestion)

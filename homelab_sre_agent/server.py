@@ -1,19 +1,18 @@
 from __future__ import annotations
 
-from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from html import escape
 import hmac
 import json
 import logging
 import threading
+from html import escape
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
 
 from .config import Config
 from .dashboard import render_family_from_state, render_index_from_state
 from .service import IncidentPayloadError, SREService
-
 
 LOGGER = logging.getLogger("homelab-sre-agent.server")
 MAX_BODY_BYTES = 256 * 1024
@@ -307,9 +306,7 @@ def openapi_document() -> dict[str, Any]:
                         "200": {
                             "description": "Service health and dry-run mode.",
                             "content": {
-                                "application/json": {
-                                    "schema": {"$ref": "#/components/schemas/HealthResponse"}
-                                }
+                                "application/json": {"schema": {"$ref": "#/components/schemas/HealthResponse"}}
                             },
                         }
                     },
@@ -375,15 +372,11 @@ def openapi_document() -> dict[str, Any]:
                         },
                         "400": {
                             "description": "Missing or invalid query parameters.",
-                            "content": {
-                                "text/html": {"schema": {"type": "string"}}
-                            },
+                            "content": {"text/html": {"schema": {"type": "string"}}},
                         },
                         "404": {
                             "description": "No matching family exists.",
-                            "content": {
-                                "text/html": {"schema": {"type": "string"}}
-                            },
+                            "content": {"text/html": {"schema": {"type": "string"}}},
                         },
                     },
                 }
@@ -399,11 +392,7 @@ def openapi_document() -> dict[str, Any]:
                     "security": [{"bearerAuth": []}, {}],
                     "requestBody": {
                         "required": True,
-                        "content": {
-                            "application/json": {
-                                "schema": {"$ref": "#/components/schemas/IncidentPayload"}
-                            }
-                        },
+                        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/IncidentPayload"}}},
                     },
                     "responses": {
                         "200": {
@@ -412,27 +401,15 @@ def openapi_document() -> dict[str, Any]:
                         },
                         "422": {
                             "description": "Invalid JSON or an incident payload that cannot be processed.",
-                            "content": {
-                                "application/json": {
-                                    "schema": {"$ref": "#/components/schemas/ErrorResponse"}
-                                }
-                            },
+                            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorResponse"}}},
                         },
                         "401": {
                             "description": "Bearer token missing or invalid when token auth is enabled.",
-                            "content": {
-                                "application/json": {
-                                    "schema": {"$ref": "#/components/schemas/ErrorResponse"}
-                                }
-                            },
+                            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorResponse"}}},
                         },
                         "500": {
                             "description": "Unexpected incident handling failure.",
-                            "content": {
-                                "application/json": {
-                                    "schema": {"$ref": "#/components/schemas/ErrorResponse"}
-                                }
-                            },
+                            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorResponse"}}},
                         },
                     },
                 }
