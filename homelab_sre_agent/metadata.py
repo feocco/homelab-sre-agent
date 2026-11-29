@@ -49,11 +49,22 @@ class ServiceCatalog:
         return unknown_service(container_name, self.default_issue_repo)
 
 
-def load_catalog(path: Path, *, default_issue_repo: str) -> ServiceCatalog:
-    if not path.exists():
-        return ServiceCatalog(services=(), default_issue_repo=default_issue_repo)
+class CatalogUnavailableError(RuntimeError):
+    """The service metadata file is missing or unreadable, so incidents cannot be routed."""
 
-    payload = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+
+def load_catalog(path: Path, *, default_issue_repo: str) -> ServiceCatalog:
+    # A missing file used to load as an empty catalog, which silently ignored every
+    # incident as an unknown service. Fail loudly so intake returns 503 and the
+    # watcher keeps the incident for retry.
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise CatalogUnavailableError(f"service metadata unavailable at {path}: {exc.strerror or exc}") from exc
+    try:
+        payload = yaml.safe_load(text) or {}
+    except yaml.YAMLError as exc:
+        raise CatalogUnavailableError(f"service metadata at {path} is not valid YAML") from exc
     if not isinstance(payload, dict):
         raise ValueError(f"{path} must contain a YAML mapping")
 

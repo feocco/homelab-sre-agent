@@ -12,8 +12,8 @@ from typing import Any, Protocol
 
 from .config import Config
 from .docker_logs import DockerLogCollector
-from .github import GitHubClient, GitHubIssue, IssueResult
-from .metadata import ServiceCatalog, ServiceMetadata
+from .github import GitHubAPIError, GitHubClient, GitHubIssue, IssueResult
+from .metadata import CatalogUnavailableError, ServiceCatalog, ServiceMetadata
 from .notifications import PHONE_APPROVAL_TOKEN_TTL_SECONDS, IssueNotifier, make_approval_action
 from .redact import redact_text
 from .state import CommentRollup, RecurrenceSummary, StateStore, format_dt, parse_dt, utc_now
@@ -146,6 +146,7 @@ class SREService:
         service = self._catalog().match(container_name=incident.container_name, image=incident.image)
 
         if not service.sre_enabled:
+            LOGGER.info("Ignored incident for %s container=%s: sre disabled", service.name, incident.container_name)
             return {"ok": True, "status": "ignored", "reason": "sre disabled", "service": service.name}
 
         raw_logs = self._collect_logs(service, incident, now)
@@ -180,80 +181,36 @@ class SREService:
             diagnostic_reference=bundle.reference,
         )
 
-        title = issue_title(service, incident, state_key)
-        labels = sorted({*service.labels, SRE_LABEL, incident.severity.lower()})
-        if claim.action == "create_issue":
-            self._ensure_service_labels(service, labels)
-            issue = self.github.find_open_issue_by_title(repo=service.issue_repo, title=title, label=SRE_LABEL)
-            issue_action = "reused"
-            if issue is None:
-                try:
-                    issue = self.github.create_issue(
-                        repo=service.issue_repo,
-                        title=title,
-                        body=issue_body(
-                            service,
-                            incident,
-                            analysis,
-                            sanitized_line,
-                            bundle,
-                            self.config.dry_run,
-                            state_key,
-                            recurrence,
-                        ),
-                        labels=labels,
-                    )
-                except Exception:
-                    self.state.fail_issue_claim(fingerprint=state_key, now=now)
-                    raise
-                issue_action = "created"
-            issue_result = issue
-            self.state.set_issue(fingerprint=state_key, issue_number=issue.number, issue_url=issue.url, now=now)
-            self._upload_diagnostic_summary(
-                service=service,
-                issue=issue_result,
-                state_key=state_key,
-                diagnostic_reference=bundle.reference,
-                recurrence=recurrence,
-                now=now,
-            )
-            if issue_action == "created":
-                self._notify_issue_created(service, incident, analysis, sanitized_line, state_key, issue, now)
-        elif claim.action == "issue_creation_in_flight":
-            dispatch = self._autofix_wait_status(service)
-            LOGGER.info("Deferred issue update for %s fingerprint=%s", service.name, incident.fingerprint[:12])
-            return {
-                "ok": True,
-                "status": "issue_creation_in_flight",
-                "service": service.name,
-                "issue": None,
-                "dispatch": dispatch,
-                "diagnostic": {"path": bundle.path, "reference": bundle.reference},
-                "dry_run": self.config.dry_run,
-            }
-        else:
-            issue_result = IssueResult(
-                repo=service.issue_repo,
-                number=claim.record.issue_number or 0,
-                url=claim.record.issue_url
-                or f"https://github.com/{service.issue_repo}/issues/{claim.record.issue_number}",
-            )
-            rollup = self.state.record_pending_comment(
-                fingerprint=state_key,
-                now=now,
-                line=sanitized_line,
-                bundle_reference=bundle.reference,
-                cooldown_seconds=self.config.issue_comment_cooldown_seconds,
-            )
-            if rollup is not None and claim.record.issue_number is not None:
-                self.github.comment_issue(
-                    repo=service.issue_repo,
-                    issue_number=claim.record.issue_number,
-                    body=agent_comment(issue_comment(rollup, recurrence)),
-                )
-                self.state.mark_comment_sent(fingerprint=state_key, now=now)
-            issue_action = "updated"
-            if issue_result.number:
+        try:
+            title = issue_title(service, incident, state_key)
+            labels = sorted({*service.labels, SRE_LABEL, incident.severity.lower()})
+            if claim.action == "create_issue":
+                self._ensure_service_labels(service, labels)
+                issue = self.github.find_open_issue_by_title(repo=service.issue_repo, title=title, label=SRE_LABEL)
+                issue_action = "reused"
+                if issue is None:
+                    try:
+                        issue = self.github.create_issue(
+                            repo=service.issue_repo,
+                            title=title,
+                            body=issue_body(
+                                service,
+                                incident,
+                                analysis,
+                                sanitized_line,
+                                bundle,
+                                self.config.dry_run,
+                                state_key,
+                                recurrence,
+                            ),
+                            labels=labels,
+                        )
+                    except Exception:
+                        self.state.fail_issue_claim(fingerprint=state_key, now=now)
+                        raise
+                    issue_action = "created"
+                issue_result = issue
+                self.state.set_issue(fingerprint=state_key, issue_number=issue.number, issue_url=issue.url, now=now)
                 self._upload_diagnostic_summary(
                     service=service,
                     issue=issue_result,
@@ -262,6 +219,74 @@ class SREService:
                     recurrence=recurrence,
                     now=now,
                 )
+                if issue_action == "created":
+                    self._notify_issue_created(service, incident, analysis, sanitized_line, state_key, issue, now)
+            elif claim.action == "issue_creation_in_flight":
+                dispatch = self._autofix_wait_status(service)
+                LOGGER.info("Deferred issue update for %s fingerprint=%s", service.name, incident.fingerprint[:12])
+                return {
+                    "ok": True,
+                    "status": "issue_creation_in_flight",
+                    "service": service.name,
+                    "issue": None,
+                    "dispatch": dispatch,
+                    "diagnostic": {"path": bundle.path, "reference": bundle.reference},
+                    "dry_run": self.config.dry_run,
+                }
+            else:
+                issue_result = IssueResult(
+                    repo=service.issue_repo,
+                    number=claim.record.issue_number or 0,
+                    url=claim.record.issue_url
+                    or f"https://github.com/{service.issue_repo}/issues/{claim.record.issue_number}",
+                )
+                rollup = self.state.record_pending_comment(
+                    fingerprint=state_key,
+                    now=now,
+                    line=sanitized_line,
+                    bundle_reference=bundle.reference,
+                    cooldown_seconds=self.config.issue_comment_cooldown_seconds,
+                )
+                if rollup is not None and claim.record.issue_number is not None:
+                    self.github.comment_issue(
+                        repo=service.issue_repo,
+                        issue_number=claim.record.issue_number,
+                        body=agent_comment(issue_comment(rollup, recurrence)),
+                    )
+                    self.state.mark_comment_sent(fingerprint=state_key, now=now)
+                issue_action = "updated"
+                if issue_result.number:
+                    self._upload_diagnostic_summary(
+                        service=service,
+                        issue=issue_result,
+                        state_key=state_key,
+                        diagnostic_reference=bundle.reference,
+                        recurrence=recurrence,
+                        now=now,
+                    )
+
+        except (GitHubAPIError, OSError) as exc:
+            # The observation and diagnostics are already stored. A GitHub failure
+            # (403 permissions, 422 validation, network) must not turn into a 500,
+            # which made the watcher drop the incident.
+            if claim.action == "create_issue":
+                self.state.fail_issue_claim(fingerprint=state_key, now=now)
+            status = getattr(exc, "status", None)
+            LOGGER.warning(
+                "Recorded incident for %s fingerprint=%s; GitHub sync failed: %s",
+                service.name,
+                incident.fingerprint[:12],
+                f"HTTP {status}" if status else type(exc).__name__,
+            )
+            return {
+                "ok": True,
+                "status": "recorded",
+                "service": service.name,
+                "issue": None,
+                "github_error": status or type(exc).__name__,
+                "diagnostic": {"path": bundle.path, "reference": bundle.reference},
+                "dry_run": self.config.dry_run,
+            }
 
         dispatch = self._autofix_wait_status(service)
         LOGGER.info("%s issue for %s fingerprint=%s", issue_action, service.name, incident.fingerprint[:12])
@@ -848,6 +873,14 @@ class SREService:
         for label in labels:
             color, description = AUTOFIX_LABELS.get(label, ("ededed", "Homelab SRE"))
             self.github.ensure_label(repo=repo, name=label, color=color, description=description)
+
+    def catalog_health(self) -> str | None:
+        """Returns why incidents cannot be routed, or None when the catalog loads."""
+        try:
+            self._catalog()
+        except CatalogUnavailableError as exc:
+            return str(exc)
+        return None
 
     def _catalog(self) -> ServiceCatalog:
         if self.catalog_loader is not None:
