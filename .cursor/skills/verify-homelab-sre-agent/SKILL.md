@@ -1,6 +1,6 @@
 ---
 name: verify-homelab-sre-agent
-description: Launch and drive the homelab-sre-agent HTTP service with isolated local state and mocked external boundaries. Use after changing incident intake, dispatch, diagnostics, auth, health, OpenAPI, or dashboard behavior.
+description: Launch and drive the homelab-sre-agent HTTP service with isolated local state and mocked external boundaries. Use after changing incident intake, the triage lifecycle, the worker API, diagnostics, auth, health, OpenAPI, or dashboard behavior.
 ---
 
 # Verify homelab-sre-agent
@@ -52,14 +52,17 @@ Drive the HTTP path:
 
 The helper reads the ephemeral token from a mode-0600 scratch file and sends it
 as a bearer token without printing it. It posts the complete sample incident to
-`POST /v1/incidents`. After HTTP 200, it sends a one-shot approval signal to the
-mocked GitHub boundary, waits for the real service approval poll, and reads the
-captured GitHub `repository_dispatch`. It then posts malformed JSON through the
-same endpoint.
+`POST /v1/incidents`. After HTTP 200, it waits for the captured triage handoff
+for the new family, then drives the worker API with its own scratch token: the
+queue without and with the token, one allowed transition to `triaged`, one
+disallowed transition, and the family detail with its audit trail. It then posts
+malformed JSON to the intake endpoint.
 
-The drive passes only when intake returns 200, exactly one dispatch exists, the
-dispatch has 12 logical properties, the dispatch has at most 10 top-level
-properties, and malformed JSON returns 422 with an error body. See
+The drive passes only when intake returns 200 with lifecycle `new`, exactly one
+triage handoff exists, the worker API answers 401 without its token, the queue
+holds only the new family, the allowed transition returns 200, the disallowed one
+returns 422, the audit trail reads `new by sre-agent -> triaged by
+verification-worker`, and malformed JSON returns 422 with an error body. See
 [`features/README.md`](features/README.md) for the maintained API feature map.
 
 ## Evidence
@@ -71,14 +74,14 @@ Each run writes evidence under:
 ```
 
 `results.json` contains the health response, complete synthetic incident,
-intake response, captured dispatch, property counts, malformed response, and
+intake response, triage handoff, worker API statuses, audit trail, malformed response, and
 cleanup result. `transcript.txt` contains the concise secret-free proof for a
-pull request. `server.log` contains local server output. The bearer token is
-never copied into evidence.
+pull request. `server.log` contains local server output. Neither bearer token is
+copied into evidence.
 
-Proof must include the real HTTP action and the resulting dispatch. Do not use
+Proof must include the real HTTP actions and the resulting audit trail. Do not use
 an internal service call as a substitute. Keep mocks at the GitHub, Docker log,
-and diagnostic publisher boundaries.
+and triage-worker boundaries.
 
 ## Cleanup
 

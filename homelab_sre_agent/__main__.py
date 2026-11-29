@@ -1,20 +1,19 @@
 from __future__ import annotations
 
-import asyncio
 import logging
 import sys
 import threading
 import time
 
 from .config import Config
-from .diagnostics import S3DiagnosticPublisher
 from .docker_logs import DockerLogCollector
 from .github import github_client_from_config
 from .metadata import load_catalog
-from .notifications import IssueNotifier, PhoneApprovalListener
+from .notifications import IssueNotifier
 from .server import SREServer
 from .service import SREService
 from .state import StateStore
+from .triage import WorkerTriageNotifier
 
 
 def main() -> int:
@@ -32,52 +31,22 @@ def main() -> int:
         github=github,
         logs=DockerLogCollector(),
         issue_notifier=IssueNotifier() if config.issue_notifications_enabled else None,
-        diagnostic_publisher=diagnostic_publisher_from_config(config),
+        triage_notifier=triage_notifier_from_config(config),
     )
     start_lifecycle_sweeper(config, service)
-    start_approval_poller(config, service)
-    start_phone_approval_listener(config, service)
     SREServer(config=config, service=service).serve_forever()
     return 0
 
 
-def diagnostic_publisher_from_config(config: Config) -> S3DiagnosticPublisher | None:
-    if not config.diagnostic_publish_enabled:
+def triage_notifier_from_config(config: Config) -> WorkerTriageNotifier | None:
+    if not config.incident_worker_url or not config.worker_token:
+        logging.getLogger("homelab-sre-agent.triage").info("Incident worker handoff disabled")
         return None
-    if not config.diagnostic_s3_bucket:
-        raise ValueError("SRE_DIAGNOSTIC_S3_BUCKET is required when SRE_DIAGNOSTIC_PUBLISH_ENABLED=true")
-    return S3DiagnosticPublisher(
-        bucket=config.diagnostic_s3_bucket,
-        prefix=config.diagnostic_s3_prefix,
-        url_ttl_seconds=config.diagnostic_url_ttl_seconds,
-        region_name=config.diagnostic_s3_region,
+    return WorkerTriageNotifier(
+        base_url=config.incident_worker_url,
+        token=config.worker_token,
+        timeout_seconds=config.http_timeout_seconds,
     )
-
-
-def start_approval_poller(config: Config, service: SREService) -> None:
-    if config.approval_poll_seconds <= 0:
-        logging.getLogger("homelab-sre-agent.approvals").info("Autofix approval polling disabled")
-        return
-
-    logger = logging.getLogger("homelab-sre-agent.approvals")
-    try:
-        service.ensure_autofix_labels()
-    except Exception:
-        logger.exception("Autofix label startup ensure failed")
-
-    def poll_forever() -> None:
-        while True:
-            try:
-                result = service.poll_autofix_approvals()
-                if result["processed"]:
-                    logger.info("Autofix approval poll result: %s", result)
-            except Exception:
-                logger.exception("Autofix approval poll failed")
-            time.sleep(config.approval_poll_seconds)
-
-    thread = threading.Thread(target=poll_forever, name="sre-autofix-approvals", daemon=True)
-    thread.start()
-    logger.info("Autofix approval polling every %s seconds", config.approval_poll_seconds)
 
 
 def start_lifecycle_sweeper(config: Config, service: SREService) -> None:
@@ -98,20 +67,6 @@ def start_lifecycle_sweeper(config: Config, service: SREService) -> None:
 
     threading.Thread(target=sweep_forever, name="sre-lifecycle-sweep", daemon=True).start()
     logger.info("Lifecycle sweep every %s seconds", config.lifecycle_sweep_seconds)
-
-
-def start_phone_approval_listener(config: Config, service: SREService) -> None:
-    logger = logging.getLogger("homelab-sre-agent.phone-approvals")
-    if not config.phone_approvals_enabled:
-        logger.info("Phone approval listener disabled")
-        return
-
-    def run_listener() -> None:
-        asyncio.run(PhoneApprovalListener(service).run_forever())
-
-    thread = threading.Thread(target=run_listener, name="sre-phone-approvals", daemon=True)
-    thread.start()
-    logger.info("Phone approval listener enabled")
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@ SRE_SERVICE_METADATA_PATH="$PWD/examples/services.yaml" \
 SRE_DIAGNOSTIC_DIR="$PWD/data/local/diagnostics" \
 SRE_DIAGNOSTIC_REFERENCE_ROOT="$PWD/data/local/diagnostics" \
 SRE_DRY_RUN=true \
-SRE_APPROVAL_POLL_SECONDS=0 \
+SRE_LIFECYCLE_SWEEP_SECONDS=0 \
 SERVICE_HOST=127.0.0.1 \
 SERVICE_PORT=8094 \
 .venv/bin/python -m homelab_sre_agent
@@ -53,15 +53,17 @@ Run the project-local HTTP verification:
   response status codes, and the OpenAPI document. Change the route test and
   OpenAPI response together when the HTTP contract changes.
 - `homelab_sre_agent/service.py` owns incident coordination, recurrence,
-  diagnostics, issue lifecycle, approval gates, and dispatch policy.
+  diagnostics, issue lifecycle, suppressions, and the triage handoff.
+- `homelab_sre_agent/lifecycle.py` owns triage states, allowed transitions,
+  and the `transitions` audit table.
 - `homelab_sre_agent/state.py` owns SQLite schema and persistence.
 - `homelab_sre_agent/config.py` and `homelab_sre_agent/metadata.py` parse
   environment and service metadata at their boundaries.
-- `github.py`, `docker_logs.py`, `diagnostics.py`, and `notifications.py` own
+- `github.py`, `docker_logs.py`, `triage.py`, and `notifications.py` own
   external-system adapters. Keep network and Docker behavior out of the
   service.
-- `dashboard.py` owns read-only dashboard rendering. Do not add mutation,
-  approval, or retry actions to dashboard routes.
+- `dashboard.py` owns read-only dashboard rendering. Do not add mutation
+  actions to dashboard routes; state changes go through the worker API.
 - `examples/` and `docs/` describe the public contract. Private deployment
   values and service mappings belong in `homelab-config`.
 
@@ -71,7 +73,7 @@ Tests run with pytest and use `unittest.TestCase`. Use temporary directories,
 ephemeral port `0`, real SQLite state, and fakes at production boundaries.
 Drive HTTP behavior through `SREServer` instead of calling its handler methods
 directly. Assert caller-visible responses and external effects, such as a
-captured GitHub dispatch. Do not require Docker, GitHub, S3, Home Assistant, or
+captured GitHub issue. Do not require Docker, GitHub, Home Assistant, or
 other network services.
 
 ## Protect secrets and deployments

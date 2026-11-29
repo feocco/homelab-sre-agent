@@ -191,80 +191,6 @@ class GitHubClient:
                 return IssueResult(repo=repo, number=int(item["number"]), url=str(item["html_url"]))
         return None
 
-    def repository_dispatch(self, *, repo: str, event_type: str, client_payload: dict[str, Any]) -> None:
-        if len(client_payload) > 10:
-            raise ValueError("GitHub repository_dispatch client_payload allows at most 10 top-level properties")
-        if self.dry_run:
-            self.dry_run_actions.append(
-                {
-                    "action": "repository_dispatch",
-                    "repo": repo,
-                    "event_type": event_type,
-                    "client_payload": client_payload,
-                }
-            )
-            return
-        self._request(
-            "POST",
-            f"/repos/{repo_path(repo)}/dispatches",
-            {"event_type": event_type, "client_payload": client_payload},
-            expect_json=False,
-        )
-
-    def list_open_issues_with_label(self, *, repo: str, label: str) -> list[GitHubIssue]:
-        if self.dry_run:
-            return []
-        response = self._request(
-            "GET",
-            f"/repos/{repo_path(repo)}/issues?state=open&labels={quote(label, safe='')}&per_page=100",
-            None,
-        )
-        if not isinstance(response, list):
-            raise RuntimeError("GitHub API returned a non-list issue response")
-        issues: list[GitHubIssue] = []
-        for item in response:
-            if not isinstance(item, dict) or "pull_request" in item:
-                continue
-            labels = tuple(
-                str(label_item.get("name"))
-                for label_item in item.get("labels", [])
-                if isinstance(label_item, dict) and label_item.get("name")
-            )
-            issues.append(
-                GitHubIssue(
-                    repo=repo,
-                    number=int(item["number"]),
-                    url=str(item["html_url"]),
-                    title=str(item.get("title") or ""),
-                    labels=labels,
-                )
-            )
-        return issues
-
-    def add_issue_labels(self, *, repo: str, issue_number: int, labels: list[str]) -> None:
-        if not labels:
-            return
-        if self.dry_run:
-            self.dry_run_actions.append(
-                {"action": "add_issue_labels", "repo": repo, "issue_number": issue_number, "labels": labels}
-            )
-            return
-        self._request("POST", f"/repos/{repo_path(repo)}/issues/{issue_number}/labels", {"labels": labels})
-
-    def remove_issue_label(self, *, repo: str, issue_number: int, label: str) -> None:
-        if self.dry_run:
-            self.dry_run_actions.append(
-                {"action": "remove_issue_label", "repo": repo, "issue_number": issue_number, "label": label}
-            )
-            return
-        self._request(
-            "DELETE",
-            f"/repos/{repo_path(repo)}/issues/{issue_number}/labels/{quote(label, safe='')}",
-            None,
-            expect_json=False,
-            not_found_ok=True,
-        )
-
     def ensure_label(self, *, repo: str, name: str, color: str, description: str) -> None:
         if self.dry_run:
             return
@@ -281,9 +207,6 @@ class GitHubClient:
             f"/repos/{repo_path(repo)}/labels",
             {"name": name, "color": color, "description": description},
         )
-
-    def open_pull_request_exists(self, *, repo: str, branch: str) -> bool:
-        return self.find_pull_request_by_branch(repo=repo, branch=branch, state="open") is not None
 
     def get_issue_details(self, *, repo: str, issue_number: int) -> GitHubIssueDetails | None:
         if self.dry_run:

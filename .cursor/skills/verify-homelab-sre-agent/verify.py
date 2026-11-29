@@ -17,6 +17,7 @@ import threading
 import time
 from typing import Any
 from urllib.error import HTTPError
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 import uuid
 
@@ -29,7 +30,8 @@ from homelab_sre_agent.config import Config
 from homelab_sre_agent.github import GitHubIssue, IssueResult
 from homelab_sre_agent.metadata import load_catalog
 from homelab_sre_agent.server import SREServer
-from homelab_sre_agent.service import AUTOFIX_APPROVED_LABEL, SREService
+from homelab_sre_agent.lifecycle import Lifecycle
+from homelab_sre_agent.service import SREService
 from homelab_sre_agent.state import StateStore
 
 
@@ -45,22 +47,6 @@ INCIDENT_PROPERTIES = (
     "fingerprint",
     "occurred_at",
 )
-DISPATCH_BASE_PROPERTIES = (
-    "issue_number",
-    "issue_url",
-    "fingerprint",
-    "state_fingerprint",
-    "service_name",
-    "container_name",
-    "deployment_repo",
-    "deployment_path",
-)
-DIAGNOSTIC_PROPERTIES = (
-    "url",
-    "reference",
-    "diagnostic_uploaded_at",
-    "diagnostic_expires_at",
-)
 FIXED_NOW = datetime(2026, 11, 2, 4, 26, tzinfo=UTC)
 DEFAULT_EVIDENCE_ROOT = Path(tempfile.gettempdir()) / "homelab-sre-agent-verification-evidence"
 
@@ -74,31 +60,10 @@ class VerificationLogs:
         return "2026-11-02T04:26:00Z ERROR database connection failed"
 
 
-class VerificationDiagnosticPublisher:
-    def upload(
-        self,
-        *,
-        service: Any,
-        issue: IssueResult,
-        state_key: str,
-        diagnostic_reference: str,
-        recurrence: Any,
-        now: datetime,
-    ) -> str:
-        return f"verification/{service.name}/issue-{issue.number}/diagnostic.json"
-
-    def presign(self, object_key: str) -> str:
-        return f"https://diagnostics.invalid/{object_key}"
-
-
 class VerificationGitHub:
-    def __init__(self, dispatches_path: Path, approval_signal_path: Path) -> None:
-        self.dispatches_path = dispatches_path
-        self.approval_signal_path = approval_signal_path
+    def __init__(self) -> None:
         self.issue: GitHubIssue | None = None
         self.lock = threading.RLock()
-        self.dispatches: list[dict[str, Any]] = []
-        self.approval_consumed = False
 
     def ensure_label(self, *, repo: str, name: str, color: str, description: str) -> None:
         return None
@@ -128,81 +93,11 @@ class VerificationGitHub:
             )
             return IssueResult(repo=repo, number=self.issue.number, url=self.issue.url)
 
-    def list_open_issues_with_label(self, *, repo: str, label: str) -> list[GitHubIssue]:
-        with self.lock:
-            if label == AUTOFIX_APPROVED_LABEL:
-                self._consume_approval_signal()
-            if self.issue is None or self.issue.repo != repo or label not in self.issue.labels:
-                return []
-            return [self.issue]
-
-    def add_issue_labels(self, *, repo: str, issue_number: int, labels: list[str]) -> None:
-        with self.lock:
-            issue = self._matching_issue(repo, issue_number)
-            self.issue = GitHubIssue(
-                repo=issue.repo,
-                number=issue.number,
-                url=issue.url,
-                title=issue.title,
-                labels=tuple(sorted(set(issue.labels).union(labels))),
-            )
-
-    def remove_issue_label(self, *, repo: str, issue_number: int, label: str) -> None:
-        with self.lock:
-            issue = self._matching_issue(repo, issue_number)
-            self.issue = GitHubIssue(
-                repo=issue.repo,
-                number=issue.number,
-                url=issue.url,
-                title=issue.title,
-                labels=tuple(item for item in issue.labels if item != label),
-            )
-
     def comment_issue(self, *, repo: str, issue_number: int, body: str) -> None:
         self._matching_issue(repo, issue_number)
 
-    def open_pull_request_exists(self, *, repo: str, branch: str) -> bool:
-        return False
-
-    def repository_dispatch(
-        self,
-        *,
-        repo: str,
-        event_type: str,
-        client_payload: dict[str, Any],
-    ) -> None:
-        if len(client_payload) > 10:
-            raise ValueError("GitHub repository_dispatch client_payload allows at most 10 top-level properties")
-        action = {
-            "action": "repository_dispatch",
-            "repo": repo,
-            "event_type": event_type,
-            "client_payload": client_payload,
-        }
-        with self.lock:
-            self.dispatches.append(action)
-            write_json_file(self.dispatches_path, self.dispatches)
-
-    def _matching_issue(self, repo: str, issue_number: int) -> GitHubIssue:
-        if self.issue is None or self.issue.repo != repo or self.issue.number != issue_number:
-            raise VerificationError(f"mock GitHub issue {repo}#{issue_number} does not exist")
-        return self.issue
-
-    def _consume_approval_signal(self) -> None:
-        if self.approval_consumed or self.issue is None or not self.approval_signal_path.exists():
-            return
-        approval = read_json_file(self.approval_signal_path)
-        if approval != {"issue_number": self.issue.number, "repo": self.issue.repo}:
-            raise VerificationError("mock GitHub approval signal does not match the created issue")
-        self.approval_signal_path.unlink()
-        self.approval_consumed = True
-        self.issue = GitHubIssue(
-            repo=self.issue.repo,
-            number=self.issue.number,
-            url=self.issue.url,
-            title=self.issue.title,
-            labels=tuple(sorted(set(self.issue.labels).union({AUTOFIX_APPROVED_LABEL}))),
-        )
+    def close_issue(self, *, repo: str, issue_number: int) -> None:
+        return None
 
 
 def sample_incident() -> dict[str, Any]:
@@ -224,7 +119,7 @@ def sample_incident() -> dict[str, Any]:
     }
 
 
-def make_config(run_dir: Path, incident_token: str) -> Config:
+def make_config(run_dir: Path, incident_token: str, worker_token: str) -> Config:
     return Config(
         state_path=run_dir / "state.sqlite3",
         service_metadata_path=run_dir / "services.yaml",
@@ -243,23 +138,15 @@ def make_config(run_dir: Path, incident_token: str) -> Config:
         docker_log_lookback_seconds=600,
         episode_window_seconds=0,
         diagnostic_max_bytes=1_000_000,
-        investigation_cooldown_seconds=0,
         issue_comment_cooldown_seconds=3600,
         operational_notification_cooldown_seconds=3600,
-        codex_global_daily_limit=3,
-        approval_poll_seconds=1,
         issue_notifications_enabled=False,
-        phone_approvals_enabled=False,
-        diagnostic_publish_enabled=True,
-        diagnostic_s3_bucket=None,
-        diagnostic_s3_region=None,
-        diagnostic_s3_prefix="verification",
-        diagnostic_url_ttl_seconds=3600,
-        diagnostic_retention_days=14,
         service_host="127.0.0.1",
         service_port=0,
         http_timeout_seconds=5,
         log_level="INFO",
+        worker_token=worker_token,
+        lifecycle_sweep_seconds=0,
     )
 
 
@@ -267,15 +154,24 @@ def serve(run_dir: Path) -> int:
     incident_token = os.environ.get("VERIFY_INCIDENT_TOKEN")
     if not incident_token:
         raise VerificationError("verification child did not receive its incident token")
-    config = make_config(run_dir, incident_token)
+    worker_token = os.environ.get("VERIFY_WORKER_TOKEN")
+    if not worker_token:
+        raise VerificationError("verification child did not receive its worker token")
+    config = make_config(run_dir, incident_token, worker_token)
     logging.basicConfig(
         level=getattr(logging, config.log_level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    github = VerificationGitHub(
-        run_dir / "dispatches.json",
-        run_dir / "approve-issue.json",
-    )
+    github = VerificationGitHub()
+    handoffs_path = run_dir / "handoffs.json"
+    handoffs: list[dict[str, str]] = []
+
+    def record_handoff(lifecycle: Lifecycle) -> None:
+        handoffs.append(
+            {"family_type": lifecycle.family_type, "fingerprint": lifecycle.fingerprint, "state": lifecycle.state}
+        )
+        write_json_file(handoffs_path, handoffs)
+
     service = SREService(
         config=config,
         catalog=load_catalog(config.service_metadata_path, default_issue_repo=config.default_issue_repo),
@@ -283,10 +179,9 @@ def serve(run_dir: Path) -> int:
         github=github,
         logs=VerificationLogs(),
         now_func=lambda: FIXED_NOW,
-        diagnostic_publisher=VerificationDiagnosticPublisher(),
+        triage_notifier=record_handoff,
     )
     server = SREServer(config=config, service=service)
-    poller_stopped = threading.Event()
     server_stopped = threading.Event()
 
     def stop_server(signum: int, frame: Any) -> None:
@@ -308,26 +203,14 @@ def serve(run_dir: Path) -> int:
         {"pid": os.getpid(), "url": f"http://{config.service_host}:{port}"},
     )
 
-    def poll_approvals() -> None:
-        while not poller_stopped.wait(0.05):
-            try:
-                service.poll_autofix_approvals(now=FIXED_NOW)
-            except Exception:
-                logging.getLogger("homelab-sre-agent.verification").exception("Autofix approval poll failed")
-
-    poller = threading.Thread(target=poll_approvals, name="verification-approval-poller", daemon=True)
-    poller.start()
-
     try:
         while not server_stopped.wait(0.05):
             if not server_thread.is_alive():
                 raise VerificationError("SREServer stopped before cleanup")
     finally:
-        poller_stopped.set()
         server.httpd.shutdown()
         server_thread.join(timeout=5)
         server.httpd.server_close()
-        poller.join(timeout=1)
     return 0
 
 
@@ -347,6 +230,11 @@ def launch_instance(evidence_root: Path) -> tuple[dict[str, Any], subprocess.Pop
         token_path.chmod(0o600)
         environment = os.environ.copy()
         environment["VERIFY_INCIDENT_TOKEN"] = incident_token
+        worker_token = secrets.token_urlsafe(32)
+        worker_token_path = run_dir / "worker-token"
+        worker_token_path.write_text(worker_token, encoding="utf-8")
+        worker_token_path.chmod(0o600)
+        environment["VERIFY_WORKER_TOKEN"] = worker_token
         with log_path.open("ab", buffering=0) as log_file:
             process = subprocess.Popen(
                 [sys.executable, str(HELPER_PATH), "serve", "--run-dir", str(run_dir)],
@@ -367,8 +255,8 @@ def launch_instance(evidence_root: Path) -> tuple[dict[str, Any], subprocess.Pop
             "run_dir": str(run_dir),
             "runtime_file": str(runtime_path),
             "token_file": str(token_path),
-            "approval_signal_file": str(run_dir / "approve-issue.json"),
-            "dispatches_file": str(run_dir / "dispatches.json"),
+            "worker_token_file": str(worker_token_path),
+            "handoffs_file": str(run_dir / "handoffs.json"),
             "server_log": str(log_path),
             "evidence_dir": str(evidence_dir),
         }
@@ -448,42 +336,52 @@ def drive_instance(runtime: dict[str, Any]) -> dict[str, Any]:
 
     issue = intake_body.get("issue")
     require(isinstance(issue, dict), "incident intake did not return an issue")
-    write_json_file(
-        Path(runtime["approval_signal_file"]),
-        {"issue_number": issue["number"], "repo": issue["repo"]},
-    )
+    require(intake_body.get("lifecycle") == "new", f"new family was not recorded as new: {intake_body!r}")
 
-    dispatches_path = Path(runtime["dispatches_file"])
-    wait_for_json(dispatches_path, timeout_seconds=10, predicate=lambda value: bool(value))
-    time.sleep(0.2)
-    dispatches = read_json_file(dispatches_path)
-    require(isinstance(dispatches, list), "captured dispatch evidence is not a list")
-    require(len(dispatches) == 1, f"expected exactly one repository dispatch, found {len(dispatches)}")
-    require(
-        not Path(runtime["approval_signal_file"]).exists(),
-        "mock GitHub did not consume the one-shot approval signal",
-    )
-    dispatch = dispatches[0]
-    require(dispatch.get("action") == "repository_dispatch", "captured GitHub action is not a dispatch")
-    require(dispatch.get("repo") == "example/sample-service", "dispatch targeted the wrong repository")
-    require(dispatch.get("event_type") == "homelab-sre-investigate", "dispatch used the wrong event type")
+    handoffs = wait_for_json(Path(runtime["handoffs_file"]), timeout_seconds=10, predicate=lambda value: bool(value))
+    require(len(handoffs) == 1, f"expected one triage handoff, found {len(handoffs)}")
+    handoff = handoffs[0]
+    require(handoff["state"] == "new", "triage handoff was not for a new family")
+    family_path = f"/v1/worker/incidents/{handoff['family_type']}/{quote(handoff['fingerprint'], safe='')}"
 
-    client_payload = dispatch.get("client_payload")
-    require(isinstance(client_payload, dict), "dispatch client_payload is not an object")
-    require(
-        set(client_payload) == set(DISPATCH_BASE_PROPERTIES).union({"diagnostic"}),
-        "dispatch base properties do not match the contract",
+    worker_token = Path(runtime["worker_token_file"]).read_text(encoding="utf-8")
+    worker_unauthorized_status, _ = request_json("GET", f"{runtime['url']}/v1/worker/incidents")
+    require(worker_unauthorized_status == 401, f"worker API without a token returned HTTP {worker_unauthorized_status}")
+    queue_status, queue_body = request_json("GET", f"{runtime['url']}/v1/worker/incidents", token=worker_token)
+    require(queue_status == 200, f"worker queue returned HTTP {queue_status}")
+    queued = [item["fingerprint"] for item in queue_body.get("incidents", [])]
+    require(queued == [handoff["fingerprint"]], f"worker queue does not hold exactly the new family: {queued!r}")
+
+    transition_status, transition_body = request_json(
+        "POST",
+        f"{runtime['url']}{family_path}/transitions",
+        payload={
+            "to_state": "triaged",
+            "decision": "actionable",
+            "reason": "Verification: the database connection fails on every start.",
+            "actor": "verification-worker",
+            "model": "grok-4.7",
+            "prompt_version": "verification",
+        },
+        token=worker_token,
     )
-    diagnostic = client_payload["diagnostic"]
-    require(isinstance(diagnostic, dict), "dispatch diagnostic is not an object")
-    require(
-        set(diagnostic) == set(DIAGNOSTIC_PROPERTIES),
-        "dispatch diagnostic properties do not match the contract",
+    require(transition_status == 200, f"worker transition returned HTTP {transition_status}: {transition_body!r}")
+    require(transition_body["incident"]["state"] == "triaged", "transition did not move the family to triaged")
+    bad_status, _ = request_json(
+        "POST",
+        f"{runtime['url']}{family_path}/transitions",
+        payload={"to_state": "reopened", "reason": "not allowed", "actor": "verification-worker"},
+        token=worker_token,
     )
-    dispatch_logical_properties = len(DISPATCH_BASE_PROPERTIES) + len(diagnostic)
-    dispatch_top_level_properties = len(client_payload)
-    require(dispatch_logical_properties == 12, "dispatch must have 12 logical properties")
-    require(dispatch_top_level_properties <= 10, "dispatch exceeds GitHub's top-level property limit")
+    require(bad_status == 422, f"disallowed transition returned HTTP {bad_status}")
+
+    detail_status, detail_body = request_json("GET", f"{runtime['url']}{family_path}", token=worker_token)
+    require(detail_status == 200, f"worker detail returned HTTP {detail_status}")
+    trail = [(row["from_state"], row["to_state"], row["actor"]) for row in detail_body.get("transitions", [])]
+    require(
+        trail == [(None, "new", "sre-agent"), ("new", "triaged", "verification-worker")],
+        f"audit trail does not match: {trail!r}",
+    )
 
     malformed_status, malformed_body = request_json(
         "POST",
@@ -508,15 +406,15 @@ def drive_instance(runtime: dict[str, Any]) -> dict[str, Any]:
             "logical_properties": intake_logical_properties,
         },
         "intake_response": {"status": intake_status, "body": intake_body},
-        "approval": {"signaled_after_intake": True, "one_shot": True},
-        "repository_dispatches": dispatches,
-        "dispatch_properties": {
-            "base": len(DISPATCH_BASE_PROPERTIES),
-            "diagnostic": len(diagnostic),
-            "logical": dispatch_logical_properties,
-            "top_level": dispatch_top_level_properties,
-            "top_level_limit": 10,
+        "triage_handoff": handoff,
+        "worker_api": {
+            "unauthorized_status": worker_unauthorized_status,
+            "queue_status": queue_status,
+            "transition_status": transition_status,
+            "disallowed_transition_status": bad_status,
+            "token_printed": False,
         },
+        "audit_trail": [list(row) for row in trail],
         "malformed_response": {"status": malformed_status, "body": malformed_body},
     }
 
@@ -604,7 +502,6 @@ services:
     labels: [homelab-sre, sample-service]
     sre:
       enabled: true
-      autofix: true
       repo_daily_limit: 5
 """,
         encoding="utf-8",
@@ -808,19 +705,20 @@ def render_transcript(results: dict[str, Any], evidence_dir: Path) -> str:
             "incident intake: pass "
             f"HTTP {intake['status']}, status={intake['body']['status']}, issue={intake['body']['issue']['number']}"
         )
-    if "approval" in results:
-        lines.append("approval signal: pass one-shot signal sent after HTTP 200 intake")
-    if "repository_dispatches" in results:
-        dispatch = results["repository_dispatches"][0]
-        lines.append(f"repository dispatch: pass count=1, event={dispatch['event_type']}, repo={dispatch['repo']}")
-    if "dispatch_properties" in results:
-        shape = results["dispatch_properties"]
+    if "triage_handoff" in results:
+        handoff = results["triage_handoff"]
+        lines.append(f"triage handoff: pass one {handoff['family_type']} family handed off in state {handoff['state']}")
+    if "worker_api" in results:
+        worker = results["worker_api"]
         lines.append(
-            "dispatch payload: pass "
-            f"{shape['logical']} logical properties "
-            f"({shape['base']} base + {shape['diagnostic']} diagnostic), "
-            f"{shape['top_level']} top-level <= {shape['top_level_limit']}"
+            "worker API: pass "
+            f"unauthorized={worker['unauthorized_status']}, queue={worker['queue_status']}, "
+            f"transition={worker['transition_status']}, disallowed={worker['disallowed_transition_status']}, "
+            "token not printed"
         )
+    if "audit_trail" in results:
+        steps = " -> ".join(f"{row[1]} by {row[2]}" for row in results["audit_trail"])
+        lines.append(f"audit trail: pass {steps}")
     if "malformed_response" in results:
         malformed = results["malformed_response"]
         error = str(malformed["body"]["error"]).replace("\n", " ")
