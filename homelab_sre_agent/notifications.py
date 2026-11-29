@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from .github import IssueResult
 from .metadata import ServiceMetadata
@@ -20,12 +20,11 @@ PHONE_APPROVAL_TOKEN_TTL_SECONDS = 7 * 86400
 class IssueNotifier:
     def __init__(self, notify_func: Callable[..., dict[str, Any]] | None = None) -> None:
         if notify_func is None:
-            import homelab
+            from homelab.client import notify_joe
 
-            # notify_joe accepts the notification kwargs this class passes. Cast keeps
-            # the stored callable non-optional without changing the call.
-            notify_func = cast(Callable[..., dict[str, Any]], homelab.notify_joe)
-        self.notify_func = notify_func
+            self.notify_func = notify_joe
+        else:
+            self.notify_func = notify_func
 
     def send_issue_created(
         self,
