@@ -221,6 +221,16 @@ class LifecycleTests(TestCase):
         self.assertEqual(item.state, "new")
         self.assertIn("backfilled", store.transitions(item.family_type, item.fingerprint)[0].reason)
 
+    def test_restart_rederives_titles_stored_before_a_cleaning_rule(self) -> None:
+        self.h.incident()
+        conn = self.h.service.state.connection
+        stale = "homelab-functions dependency: 2026-11-09T16:52:34.911741960Z HomelabFunctionsError: 500"
+        conn.execute("UPDATE incident_lifecycle SET title = ?", (stale,))
+        conn.commit()
+        store = LifecycleStore(StateStore(self.h.config.state_path))
+        self.assertEqual(store.list()[0].title, "homelab-functions dependency: HomelabFunctionsError: 500")
+        self.assertEqual(store.refresh_titles(), 0)
+
     def test_clean_title_drops_timestamps_and_pids(self) -> None:
         self.assertEqual(
             clean_title(
