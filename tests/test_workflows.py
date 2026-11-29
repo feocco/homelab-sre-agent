@@ -53,4 +53,3 @@ class WorkflowTests(TestCase):
         self.assertIn("needs.test-before-publish.result == 'success'", condition)
         text = (WORKFLOWS / "container.yml").read_text(encoding="utf-8")
         self.assertIn(":latest", text)
-
