@@ -13,6 +13,7 @@ from typing import Any, Protocol
 from .config import Config
 from .docker_logs import DockerLogCollector
 from .github import GitHubAPIError, GitHubClient, GitHubIssue, IssueResult
+from .lifecycle import CLOSED, DEFAULT_QUIET_HOURS, Lifecycle, LifecycleStore, clean_title
 from .metadata import CatalogUnavailableError, ServiceCatalog, ServiceMetadata
 from .notifications import PHONE_APPROVAL_TOKEN_TTL_SECONDS, IssueNotifier, make_approval_action
 from .redact import redact_text
@@ -127,6 +128,7 @@ class SREService:
         issue_notifier: IssueNotifier | None = None,
         now_func: Callable[[], datetime] | None = None,
         diagnostic_publisher: DiagnosticPublisher | None = None,
+        triage_notifier: Callable[[Lifecycle], None] | None = None,
     ) -> None:
         self.config = config
         if catalog is None and catalog_loader is None:
@@ -139,6 +141,11 @@ class SREService:
         self.issue_notifier = issue_notifier
         self.now_func = now_func or utc_now
         self.diagnostic_publisher = diagnostic_publisher
+        self.triage_notifier = triage_notifier
+        self.lifecycle = LifecycleStore(state)
+        backfilled = self.lifecycle.backfill(self.now_func())
+        if backfilled:
+            LOGGER.info("Backfilled %d incident families into the triage lifecycle", backfilled)
 
     def handle_incident(self, payload: dict[str, Any]) -> dict[str, Any]:
         now = self.now_func()
@@ -180,6 +187,9 @@ class SREService:
             representative_line=sanitized_line,
             diagnostic_reference=bundle.reference,
         )
+        lifecycle = self._observe_lifecycle(
+            family_type="incident", fingerprint=state_key, service=service, line=sanitized_line, now=now
+        )
 
         try:
             title = issue_title(service, incident, state_key)
@@ -211,6 +221,11 @@ class SREService:
                     issue_action = "created"
                 issue_result = issue
                 self.state.set_issue(fingerprint=state_key, issue_number=issue.number, issue_url=issue.url, now=now)
+                self.lifecycle.update_links(
+                    "incident",
+                    state_key,
+                    {"issue_repo": issue.repo, "issue_number": issue.number, "issue_url": issue.url},
+                )
                 self._upload_diagnostic_summary(
                     service=service,
                     issue=issue_result,
@@ -228,6 +243,7 @@ class SREService:
                     "ok": True,
                     "status": "issue_creation_in_flight",
                     "service": service.name,
+                    "lifecycle": lifecycle.state,
                     "issue": None,
                     "dispatch": dispatch,
                     "diagnostic": {"path": bundle.path, "reference": bundle.reference},
@@ -282,6 +298,7 @@ class SREService:
                 "ok": True,
                 "status": "recorded",
                 "service": service.name,
+                "lifecycle": lifecycle.state,
                 "issue": None,
                 "github_error": status or type(exc).__name__,
                 "diagnostic": {"path": bundle.path, "reference": bundle.reference},
@@ -294,6 +311,7 @@ class SREService:
             "ok": True,
             "status": issue_action,
             "service": service.name,
+            "lifecycle": lifecycle.state,
             "issue": {"repo": issue_result.repo, "number": issue_result.number, "url": issue_result.url},
             "dispatch": dispatch,
             "diagnostic": {"path": bundle.path, "reference": bundle.reference},
@@ -345,6 +363,13 @@ class SREService:
             line=line,
             diagnostic_reference=bundle.reference,
         )
+        lifecycle = self._observe_lifecycle(
+            family_type="operational",
+            fingerprint=route.fingerprint,
+            service=service,
+            line=f"{route.dependency} dependency: {line}",
+            now=now,
+        )
         notification_sent = False
         notification_reason = "disabled"
         if self.config.issue_notifications_enabled and self.issue_notifier is not None:
@@ -381,6 +406,7 @@ class SREService:
             "ok": True,
             "status": "operational_dependency",
             "service": service.name,
+            "lifecycle": lifecycle.state,
             "issue": None,
             "route": {
                 "classification": "operational_dependency",
@@ -873,6 +899,73 @@ class SREService:
         for label in labels:
             color, description = AUTOFIX_LABELS.get(label, ("ededed", "Homelab SRE"))
             self.github.ensure_label(repo=repo, name=label, color=color, description=description)
+
+    def _observe_lifecycle(
+        self, *, family_type: str, fingerprint: str, service: ServiceMetadata, line: str, now: datetime
+    ) -> Lifecycle:
+        lifecycle, needs_triage = self.lifecycle.observe(
+            family_type=family_type,
+            fingerprint=fingerprint,
+            service_name=service.name,
+            title=clean_title(line),
+            now=now,
+            line=line,
+        )
+        if needs_triage:
+            self.request_triage(lifecycle)
+        return lifecycle
+
+    def request_triage(self, lifecycle: Lifecycle) -> None:
+        if self.triage_notifier is None:
+            return
+        try:
+            self.triage_notifier(lifecycle)
+        except Exception:
+            LOGGER.exception("Could not hand %s to the triage worker", lifecycle.fingerprint)
+
+    def sweep_lifecycle(self, now: datetime | None = None) -> list[Lifecycle]:
+        """Closes verifying families that stayed quiet for their window, and
+        resolves the GitHub issue linked to each one."""
+        now = now or self.now_func()
+        last_seen: dict[tuple[str, str], str] = {}
+        with self.state._lock:
+            for row in self.state.connection.execute("SELECT fingerprint, last_seen_at FROM incidents"):
+                last_seen[("incident", row[0])] = row[1]
+            for row in self.state.connection.execute("SELECT fingerprint, latest_seen_at FROM operational_incidents"):
+                last_seen[("operational", row[0])] = row[1]
+        closed = []
+        for item in self.lifecycle.due_for_close(now=now, last_seen=last_seen):
+            hours = item.quiet_hours or DEFAULT_QUIET_HOURS
+            actions: list[dict[str, Any]] = []
+            repo = item.links.get("issue_repo")
+            number = item.links.get("issue_number")
+            if repo and number:
+                try:
+                    self.github.comment_issue(
+                        repo=str(repo),
+                        issue_number=int(number),
+                        body=agent_comment(
+                            f"Verified: no new occurrences for {hours} hours after the fix. Closing.\n\n"
+                            f"- Fix: {item.links.get('pr_url') or item.reason or 'see the incident trail'}"
+                        ),
+                    )
+                    self.github.close_issue(repo=str(repo), issue_number=int(number))
+                    actions.append({"type": "close_issue", "repo": repo, "issue_number": number})
+                except (GitHubAPIError, OSError) as exc:
+                    actions.append({"type": "close_issue_failed", "error": str(getattr(exc, "status", exc))})
+            closed.append(
+                self.lifecycle.transition(
+                    family_type=item.family_type,
+                    fingerprint=item.fingerprint,
+                    to_state=CLOSED,
+                    actor="sre-agent",
+                    reason=f"quiet for {hours}h after the fix",
+                    outcome="verified",
+                    actions=actions,
+                    now=now,
+                )
+            )
+        return closed
 
     def catalog_health(self) -> str | None:
         """Returns why incidents cannot be routed, or None when the catalog loads."""
