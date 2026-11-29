@@ -1,19 +1,20 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
+import itertools
 import secrets
 import sqlite3
 import threading
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 
 def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def format_dt(value: datetime) -> str:
-    return value.astimezone(timezone.utc).isoformat(timespec="seconds")
+    return value.astimezone(UTC).isoformat(timespec="seconds")
 
 
 def parse_dt(value: str | None) -> datetime | None:
@@ -24,8 +25,8 @@ def parse_dt(value: str | None) -> datetime | None:
     except ValueError:
         return None
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 @dataclass(frozen=True)
@@ -589,11 +590,7 @@ class StateStore:
                 average_gap_seconds=None,
                 likelihood="unknown",
             )
-        gaps = [
-            int((right - left).total_seconds())
-            for left, right in zip(observed, observed[1:])
-            if right >= left
-        ]
+        gaps = [int((right - left).total_seconds()) for left, right in itertools.pairwise(observed) if right >= left]
         last_24h = now - timedelta(hours=24)
         last_7d = now - timedelta(days=7)
         last_14d = now - timedelta(days=14)
@@ -780,12 +777,13 @@ class StateStore:
                     for row in self.connection.execute(OPERATIONAL_DASHBOARD_QUERY).fetchall()
                 )
 
-        filtered = [
-            item
-            for item in summaries
-            if (service_name is None or item.service_name == service_name)
-            and (since is None or dashboard_seen_at(item) is None or dashboard_seen_at(item) >= since)
-        ]
+        filtered = []
+        for item in summaries:
+            seen_at = dashboard_seen_at(item)
+            if (service_name is None or item.service_name == service_name) and (
+                since is None or seen_at is None or seen_at >= since
+            ):
+                filtered.append(item)
         filtered.sort(key=lambda item: item.last_seen_at, reverse=True)
         return filtered[:limit]
 
@@ -885,12 +883,16 @@ def incident_from_row(row: sqlite3.Row | None) -> IncidentRecord | None:
         pending_comment_first_seen_at=str(row["pending_comment_first_seen_at"])
         if row["pending_comment_first_seen_at"]
         else None,
-        pending_comment_last_seen_at=str(row["pending_comment_last_seen_at"]) if row["pending_comment_last_seen_at"] else None,
+        pending_comment_last_seen_at=str(row["pending_comment_last_seen_at"])
+        if row["pending_comment_last_seen_at"]
+        else None,
         pending_comment_line=str(row["pending_comment_line"]) if row["pending_comment_line"] else None,
         pending_comment_bundle_reference=str(row["pending_comment_bundle_reference"])
         if row["pending_comment_bundle_reference"]
         else None,
-        latest_diagnostic_reference=str(row["latest_diagnostic_reference"]) if row["latest_diagnostic_reference"] else None,
+        latest_diagnostic_reference=str(row["latest_diagnostic_reference"])
+        if row["latest_diagnostic_reference"]
+        else None,
         latest_diagnostic_object_key=str(row["latest_diagnostic_object_key"])
         if row["latest_diagnostic_object_key"]
         else None,
@@ -1035,7 +1037,9 @@ def incident_summary_from_row(row: sqlite3.Row) -> DashboardFamilySummary:
         source_fingerprint_count=int(row["source_fingerprint_count"] or 0),
         severity=str(row["latest_severity"]) if row["latest_severity"] else None,
         latest_line=str(row["latest_line"] or ""),
-        latest_diagnostic_reference=str(row["latest_observation_diagnostic_reference"] or row["latest_diagnostic_reference"] or "")
+        latest_diagnostic_reference=str(
+            row["latest_observation_diagnostic_reference"] or row["latest_diagnostic_reference"] or ""
+        )
         or None,
         dependency=None,
         reason=None,

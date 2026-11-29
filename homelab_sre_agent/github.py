@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime
 import json
 import threading
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -316,7 +317,8 @@ class GitHubClient:
         item = response[0]
         if not isinstance(item, dict):
             raise RuntimeError("GitHub API returned a malformed pull request response")
-        head_info = item.get("head") if isinstance(item.get("head"), dict) else {}
+        head = item.get("head")
+        head_info = head if isinstance(head, dict) else {}
         return GitHubPullRequest(
             repo=repo,
             number=int(item["number"]),

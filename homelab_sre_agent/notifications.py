@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING, Any, Callable
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, cast
 
 from .github import IssueResult
 from .metadata import ServiceMetadata
@@ -21,7 +22,9 @@ class IssueNotifier:
         if notify_func is None:
             import homelab
 
-            notify_func = homelab.notify_joe
+            # notify_joe accepts the notification kwargs this class passes. Cast keeps
+            # the stored callable non-optional without changing the call.
+            notify_func = cast(Callable[..., dict[str, Any]], homelab.notify_joe)
         self.notify_func = notify_func
 
     def send_issue_created(
@@ -119,6 +122,7 @@ class PhoneApprovalListener:
         router.register(SRE_APPROVE_ACTION_PREFIX, self._handle_approval)
 
         async with homelab.HomeAssistantWebSocketClient.from_env() as ha:
+
             async def route_event(event: dict[str, Any]) -> None:
                 if router.handle_event(event):
                     LOGGER.info("Handled SRE phone approval action")

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import re
 
-
 SECRET_ASSIGNMENT = re.compile(
     r"(?i)\b([a-z0-9_]*(?:token|secret|password|passwd|api[_-]?key|authorization|credential)[a-z0-9_]*)"
     r"\s*[:=]\s*([^\s,;]+)"

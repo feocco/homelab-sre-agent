@@ -1,22 +1,22 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime, timedelta
-from fnmatch import fnmatch
 import hashlib
 import logging
 import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from fnmatch import fnmatch
 from pathlib import Path
-from typing import Any, Callable, Protocol
+from typing import Any, Protocol
 
 from .config import Config
 from .docker_logs import DockerLogCollector
 from .github import GitHubClient, GitHubIssue, IssueResult
 from .metadata import ServiceCatalog, ServiceMetadata
-from .notifications import IssueNotifier, PHONE_APPROVAL_TOKEN_TTL_SECONDS, make_approval_action
+from .notifications import PHONE_APPROVAL_TOKEN_TTL_SECONDS, IssueNotifier, make_approval_action
 from .redact import redact_text
 from .state import CommentRollup, RecurrenceSummary, StateStore, format_dt, parse_dt, utc_now
-
 
 LOGGER = logging.getLogger("homelab-sre-agent")
 MAX_PUBLIC_LINE_CHARS = 1000
@@ -69,7 +69,7 @@ class Incident:
     detected_at: str
 
     @classmethod
-    def from_payload(cls, payload: dict[str, Any]) -> "Incident":
+    def from_payload(cls, payload: dict[str, Any]) -> Incident:
         incident = payload.get("incident")
         if not isinstance(incident, dict):
             raise IncidentPayloadError("payload.incident must be an object")
@@ -181,7 +181,7 @@ class SREService:
         )
 
         title = issue_title(service, incident, state_key)
-        labels = sorted(set(service.labels + (SRE_LABEL, incident.severity.lower())))
+        labels = sorted({*service.labels, SRE_LABEL, incident.severity.lower()})
         if claim.action == "create_issue":
             self._ensure_service_labels(service, labels)
             issue = self.github.find_open_issue_by_title(repo=service.issue_repo, title=title, label=SRE_LABEL)
@@ -235,7 +235,8 @@ class SREService:
             issue_result = IssueResult(
                 repo=service.issue_repo,
                 number=claim.record.issue_number or 0,
-                url=claim.record.issue_url or f"https://github.com/{service.issue_repo}/issues/{claim.record.issue_number}",
+                url=claim.record.issue_url
+                or f"https://github.com/{service.issue_repo}/issues/{claim.record.issue_number}",
             )
             rollup = self.state.record_pending_comment(
                 fingerprint=state_key,
@@ -323,9 +324,8 @@ class SREService:
         notification_reason = "disabled"
         if self.config.issue_notifications_enabled and self.issue_notifier is not None:
             last_notification_at = parse_dt(record.last_notification_at)
-            if (
-                last_notification_at is None
-                or now - last_notification_at >= timedelta(seconds=self.config.operational_notification_cooldown_seconds)
+            if last_notification_at is None or now - last_notification_at >= timedelta(
+                seconds=self.config.operational_notification_cooldown_seconds
             ):
                 try:
                     self.issue_notifier.send_operational_incident(
@@ -601,7 +601,11 @@ class SREService:
             )
 
         service = next(
-            (item for item in catalog.services if item.name == record.service_name and item.issue_repo == record.issue_repo),
+            (
+                item
+                for item in catalog.services
+                if item.name == record.service_name and item.issue_repo == record.issue_repo
+            ),
             None,
         )
         if service is None:
@@ -651,7 +655,9 @@ class SREService:
 
     def _mark_autofix_started(self, issue: GitHubIssue, dispatch: dict[str, Any]) -> None:
         self._remove_autofix_control_labels(issue)
-        self.github.comment_issue(repo=issue.repo, issue_number=issue.number, body=self._autofix_dispatch_comment(dispatch))
+        self.github.comment_issue(
+            repo=issue.repo, issue_number=issue.number, body=self._autofix_dispatch_comment(dispatch)
+        )
 
     def _block_autofix(self, issue: GitHubIssue, *, reason: str, comment: str) -> dict[str, Any]:
         self._remove_autofix_control_labels(issue)
@@ -749,7 +755,9 @@ class SREService:
         elif reason == "autofix disabled":
             lines.append("- What happened: service metadata does not opt this service into Codex autofix.")
         elif reason == "source repo missing":
-            lines.append("- What happened: service metadata does not include a source repo to dispatch the workflow into.")
+            lines.append(
+                "- What happened: service metadata does not include a source repo to dispatch the workflow into."
+            )
         elif reason == "unknown service":
             lines.append("- What happened: the incident did not match an enabled service metadata entry.")
         elif reason == "no matching incident state":
@@ -901,7 +909,9 @@ def issue_body(
             f"- Deploy path: `{service.deploy_path or 'unknown'}`",
             f"- Runbook: {service.runbook_url or 'none'}",
             f"- Codex autofix: `{service.autofix}`",
-            f"- Autofix approval label: `{AUTOFIX_APPROVED_LABEL}`" if service.autofix else "- Autofix approval label: `not enabled`",
+            f"- Autofix approval label: `{AUTOFIX_APPROVED_LABEL}`"
+            if service.autofix
+            else "- Autofix approval label: `not enabled`",
             f"- SRE dry run: `{dry_run}`",
             "",
             "## Expected Fix Discipline",

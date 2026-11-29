@@ -1,23 +1,30 @@
 from __future__ import annotations
 
 import base64
-from datetime import datetime, timedelta, timezone
 import json
 import os
-from pathlib import Path
 import re
-import threading
 import tempfile
+import threading
 import time
+from datetime import UTC, datetime, timedelta
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from typing import TypeVar, cast
 from unittest import TestCase
 from unittest.mock import patch
-from http.server import ThreadingHTTPServer
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from homelab_sre_agent.config import Config
 from homelab_sre_agent.docker_logs import DockerLogCollector
-from homelab_sre_agent.github import GitHubAppInstallationAuth, GitHubClient, GitHubIssue, IssueResult, github_client_from_config
+from homelab_sre_agent.github import (
+    GitHubAppInstallationAuth,
+    GitHubClient,
+    GitHubIssue,
+    IssueResult,
+    github_client_from_config,
+)
 from homelab_sre_agent.metadata import load_catalog
 from homelab_sre_agent.notifications import (
     PHONE_APPROVAL_TOKEN_TTL_SECONDS,
@@ -40,6 +47,8 @@ from homelab_sre_agent.service import (
 )
 from homelab_sre_agent.state import StateStore
 
+GitHubT = TypeVar("GitHubT", bound=GitHubClient)
+
 
 class FakeLogs(DockerLogCollector):
     def __init__(self, text: str) -> None:
@@ -59,7 +68,7 @@ class FakeLogs(DockerLogCollector):
 
 class FakeClock:
     def __init__(self) -> None:
-        self.current = datetime(2026, 5, 9, 5, 0, tzinfo=timezone.utc)
+        self.current = datetime(2026, 5, 9, 5, 0, tzinfo=UTC)
 
     def now(self) -> datetime:
         return self.current
@@ -456,7 +465,7 @@ class FakeAppAuth(GitHubAppInstallationAuth):
 
     def _post_installation_token(self, jwt_token: str) -> dict:
         self.requests.append(jwt_token)
-        expires = datetime.fromtimestamp(self.now + 3600, timezone.utc).isoformat().replace("+00:00", "Z")
+        expires = datetime.fromtimestamp(self.now + 3600, UTC).isoformat().replace("+00:00", "Z")
         return {"token": f"token-{len(self.requests)}", "expires_at": expires}
 
 
@@ -503,14 +512,14 @@ class ServiceTests(TestCase):
         investigation_cooldown_seconds: int = 86400,
         issue_comment_cooldown_seconds: int = 3600,
         operational_notification_cooldown_seconds: int = 3600,
-        github: GitHubClient | None = None,
+        github: GitHubT | None = None,
         issue_notifier=None,
         issue_notifications_enabled: bool = False,
         phone_approvals_enabled: bool = False,
         codex_global_daily_limit: int = 3,
         now_func=None,
         diagnostic_publisher=None,
-    ):
+    ) -> tuple[tempfile.TemporaryDirectory[str], SREService, GitHubT]:
         tmp = tempfile.TemporaryDirectory()
         path = Path(tmp.name)
         (path / "services.yaml").write_text(metadata, encoding="utf-8")
@@ -525,7 +534,11 @@ class ServiceTests(TestCase):
             codex_global_daily_limit=codex_global_daily_limit,
         )
         catalog = load_catalog(config.service_metadata_path, default_issue_repo=config.default_issue_repo)
-        github = github or GitHubClient(token=None, api_url=config.github_api_url, dry_run=True, timeout_seconds=10)
+        if github is None:
+            github = cast(
+                GitHubT,
+                GitHubClient(token=None, api_url=config.github_api_url, dry_run=True, timeout_seconds=10),
+            )
         service = SREService(
             config=config,
             catalog=catalog,
@@ -717,7 +730,7 @@ services:
             source,
             incident,
             "ERROR token=abc failed",
-            datetime(2026, 5, 9, 5, 0, tzinfo=timezone.utc),
+            datetime(2026, 5, 9, 5, 0, tzinfo=UTC),
         )
         title = issue_title(source, incident, state_key)
         github.issues[("feocco/plant-monitor", 99)] = GitHubIssue(
@@ -1163,7 +1176,7 @@ services:
             github=github,
         )
         self.addCleanup(tmp.cleanup)
-        old = datetime(2026, 5, 1, tzinfo=timezone.utc)
+        old = datetime(2026, 5, 1, tzinfo=UTC)
         token = service.state.create_phone_approval_token(
             fingerprint="fingerprint",
             service_name="plant-monitor",
@@ -1245,7 +1258,9 @@ services:
         first_issue_key = ("feocco/plant-monitor", first["issue"]["number"])
         second_issue_key = ("feocco/plant-monitor", second["issue"]["number"])
 
-        github.add_issue_labels(repo=first_issue_key[0], issue_number=first_issue_key[1], labels=[AUTOFIX_APPROVED_LABEL])
+        github.add_issue_labels(
+            repo=first_issue_key[0], issue_number=first_issue_key[1], labels=[AUTOFIX_APPROVED_LABEL]
+        )
         service.poll_autofix_approvals()
         github.add_issue_labels(
             repo=second_issue_key[0],

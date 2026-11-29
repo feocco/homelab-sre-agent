@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import json
 import logging
 import os
@@ -61,7 +61,7 @@ DIAGNOSTIC_PROPERTIES = (
     "diagnostic_uploaded_at",
     "diagnostic_expires_at",
 )
-FIXED_NOW = datetime(2026, 11, 2, 4, 26, tzinfo=timezone.utc)
+FIXED_NOW = datetime(2026, 11, 2, 4, 26, tzinfo=UTC)
 DEFAULT_EVIDENCE_ROOT = Path(tempfile.gettempdir()) / "homelab-sre-agent-verification-evidence"
 
 
@@ -313,9 +313,7 @@ def serve(run_dir: Path) -> int:
             try:
                 service.poll_autofix_approvals(now=FIXED_NOW)
             except Exception:
-                logging.getLogger("homelab-sre-agent.verification").exception(
-                    "Autofix approval poll failed"
-                )
+                logging.getLogger("homelab-sre-agent.verification").exception("Autofix approval poll failed")
 
     poller = threading.Thread(target=poll_approvals, name="verification-approval-poller", daemon=True)
     poller.start()
@@ -334,7 +332,7 @@ def serve(run_dir: Path) -> int:
 
 
 def launch_instance(evidence_root: Path) -> tuple[dict[str, Any], subprocess.Popen[bytes]]:
-    run_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
+    run_id = f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
     run_dir = Path(tempfile.mkdtemp(prefix=f"homelab-sre-agent-verification-{run_id}-"))
     evidence_dir = evidence_root / run_id
     log_path = run_dir / "server.log"
@@ -790,9 +788,7 @@ def render_transcript(results: dict[str, Any], evidence_dir: Path) -> str:
         lines.append(f"verification: fail {results['failure']}")
     if "doctor" in results:
         health = results["doctor"]
-        lines.append(
-            f"doctor: pass owned process, HTTP {health['status']}, ok=true, dry_run=false"
-        )
+        lines.append(f"doctor: pass owned process, HTTP {health['status']}, ok=true, dry_run=false")
     if "auth" in results:
         auth = results["auth"]
         lines.append(
@@ -816,10 +812,7 @@ def render_transcript(results: dict[str, Any], evidence_dir: Path) -> str:
         lines.append("approval signal: pass one-shot signal sent after HTTP 200 intake")
     if "repository_dispatches" in results:
         dispatch = results["repository_dispatches"][0]
-        lines.append(
-            "repository dispatch: pass "
-            f"count=1, event={dispatch['event_type']}, repo={dispatch['repo']}"
-        )
+        lines.append(f"repository dispatch: pass count=1, event={dispatch['event_type']}, repo={dispatch['repo']}")
     if "dispatch_properties" in results:
         shape = results["dispatch_properties"]
         lines.append(
@@ -831,9 +824,7 @@ def render_transcript(results: dict[str, Any], evidence_dir: Path) -> str:
     if "malformed_response" in results:
         malformed = results["malformed_response"]
         error = str(malformed["body"]["error"]).replace("\n", " ")
-        lines.append(
-            f"malformed incident: pass HTTP {malformed['status']}, error={json.dumps(error)}"
-        )
+        lines.append(f"malformed incident: pass HTTP {malformed['status']}, error={json.dumps(error)}")
     if "cleanup" in results:
         lines.append("process teardown: pass")
         lines.append("scratch cleanup: pass")
@@ -879,7 +870,7 @@ def main() -> int:
         if args.command == "run":
             return run_verification(args.evidence_root)
         if args.command == "launch":
-            runtime, process = launch_instance(args.evidence_root)
+            runtime, _process = launch_instance(args.evidence_root)
             print(f"runtime_file={runtime['runtime_file']}")
             print(f"service_url={runtime['url']}")
             print(f"evidence_dir={runtime['evidence_dir']}")

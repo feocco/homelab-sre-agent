@@ -18,7 +18,42 @@ dependencies = [
 [project.optional-dependencies]
 test = [
   "pytest>=8,<9",
+  "pyright>=1.1.400,<2",
+  "ruff>=0.11,<1",
 ]
 
 [project.scripts]
 homelab-sre-agent = "homelab_sre_agent.__main__:main"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+src = ["homelab_sre_agent", "tests", ".cursor"]
+
+[tool.ruff.lint]
+select = [
+  "E",   # pycodestyle errors
+  "F",   # pyflakes
+  "I",   # isort
+  "B",   # flake8-bugbear
+  "UP",  # pyupgrade
+  "SIM", # flake8-simplify
+  "RUF", # ruff-specific
+]
+ignore = [
+  # Long HTML, issue text, and SQL lines are left as written. The formatter wraps the rest.
+  "E501",
+  # Listener and poll loops intentionally catch adapter failures, log them, and continue.
+  "BLE001",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# The verification helper puts the repo root on sys.path before importing the app.
+".cursor/skills/verify-homelab-sre-agent/verify.py" = ["E402", "I001"]
+
+[tool.pyright]
+pythonVersion = "3.12"
+typeCheckingMode = "basic"
+venvPath = "."
+venv = ".venv"
+include = ["homelab_sre_agent", "tests", ".cursor/skills/verify-homelab-sre-agent"]
