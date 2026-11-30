@@ -452,7 +452,11 @@ def openapi_document() -> dict[str, Any]:
                     },
                     "responses": {
                         "200": {
-                            "description": "Incident processed, ignored, or reused successfully.",
+                            "description": (
+                                "Incident processed, ignored, or reused successfully. "
+                                "A GitHub rejection still returns 200 after the incident is stored, "
+                                "with github_error and github_error_detail naming the repository and reason."
+                            ),
                             "content": {"application/json": {"schema": {"type": "object"}}},
                         },
                         "422": {
