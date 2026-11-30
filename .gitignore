@@ -1,6 +1,7 @@
 .env
 .venv/
 __pycache__/
+.hypothesis/
 .pytest_cache/
 .ruff_cache/
 *.pyc
