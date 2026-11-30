@@ -13,7 +13,7 @@ from typing import Any
 from .config import Config
 from .docker_logs import DockerLogCollector
 from .github import GitHubAPIError, GitHubClient, IssueResult
-from .lifecycle import CLOSED, DEFAULT_QUIET_HOURS, Lifecycle, LifecycleStore, clean_title
+from .lifecycle import CLOSED, DEFAULT_QUIET_HOURS, FIXING, VERIFYING, Lifecycle, LifecycleStore, clean_title
 from .metadata import CatalogUnavailableError, ServiceCatalog, ServiceMetadata
 from .notifications import IssueNotifier
 from .redact import redact_text
@@ -505,10 +505,78 @@ class SREService:
         except Exception:
             LOGGER.exception("Could not hand %s to the triage worker", lifecycle.fingerprint)
 
+    def _advance_fixing_when_live(self, now: datetime) -> list[Lifecycle]:
+        """Moves fixing families to verifying when a matching suppression is live.
+
+        A suppression PR is live once the running agent can load an entry that
+        matches the family's service and latest line (the config bind-mount is
+        updated on deploy). This starts the quiet window without a manual
+        worker transition.
+        """
+        suppressions = load_suppressions(self.config.suppressions_path, now.date())
+        if not suppressions:
+            return []
+        advanced: list[Lifecycle] = []
+        for item in self.lifecycle.list(states=(FIXING,)):
+            suppression = next(
+                (
+                    entry
+                    for entry in suppressions
+                    for line in self._family_lines(item)
+                    if entry.matches(item.service_name, line)
+                ),
+                None,
+            )
+            if suppression is None:
+                continue
+            reason = (
+                f"Suppression {suppression.id} is now live and matches this family "
+                f"(expires {suppression.expires.isoformat()}), so the quiet window has started."
+            )
+            updated = self.lifecycle.transition(
+                family_type=item.family_type,
+                fingerprint=item.fingerprint,
+                to_state=VERIFYING,
+                actor="sre-agent",
+                reason=reason,
+                links={"suppression_url": item.links.get("pr_url")} if item.links.get("pr_url") else None,
+                inputs={"suppression_id": suppression.id, "expires": suppression.expires.isoformat()},
+                now=now,
+            )
+            LOGGER.info(
+                "Advanced %s %s from fixing to verifying; suppression %s is live",
+                item.service_name,
+                item.fingerprint[:24],
+                suppression.id,
+            )
+            advanced.append(updated)
+        return advanced
+
+    def _family_lines(self, item: Lifecycle) -> list[str]:
+        lines: list[str] = []
+        if item.title:
+            lines.append(item.title)
+        detail = self.state.get_dashboard_family(family_type=item.family_type, fingerprint=item.fingerprint)
+        if detail is not None:
+            if detail.summary.latest_line:
+                lines.append(detail.summary.latest_line)
+            for observation in detail.observations:
+                if observation.representative_line:
+                    lines.append(observation.representative_line)
+        seen: set[str] = set()
+        unique: list[str] = []
+        for line in lines:
+            if line not in seen:
+                seen.add(line)
+                unique.append(line)
+        return unique
+
     def sweep_lifecycle(self, now: datetime | None = None) -> list[Lifecycle]:
-        """Closes verifying families that stayed quiet for their window, and
-        resolves the GitHub issue linked to each one."""
+        """Advances fixing families once their change is live, then closes
+        verifying families that stayed quiet for their window and resolves the
+        GitHub issue linked to each closed family."""
         now = now or self.now_func()
+        self._advance_fixing_when_live(now)
         last_seen: dict[tuple[str, str], str] = {}
         with self.state._lock:
             for row in self.state.connection.execute("SELECT fingerprint, last_seen_at FROM incidents"):
