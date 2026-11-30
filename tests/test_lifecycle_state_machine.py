@@ -3,10 +3,14 @@
 The reconcile_tick rule calls SREService.sweep_lifecycle. A live fix is an active
 suppression that matches the family's service and title. The sweep reads that
 file after a suppression deploy.
+
+Each example copies a database that StateStore and LifecycleStore already
+migrated. Opening that copy does not run the DDL script again.
 """
 
 from __future__ import annotations
 
+import shutil
 import tempfile
 from datetime import timedelta
 from pathlib import Path
@@ -45,6 +49,29 @@ SERVICE_NAME = "plant-monitor"
 LINE = "ERROR plant sensor read failed"
 ACTOR = "incident-worker"
 
+_SCHEMA_DIR: tempfile.TemporaryDirectory[str] | None = None
+_SCHEMA_PATH: Path | None = None
+
+
+class SchemaCopyStore(StateStore):
+    def migrate(self) -> None:
+        present = self.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'incidents'"
+        ).fetchone()
+        if present is None:
+            super().migrate()
+
+
+def schema_template() -> Path:
+    global _SCHEMA_DIR, _SCHEMA_PATH
+    if _SCHEMA_PATH is None:
+        _SCHEMA_DIR = tempfile.TemporaryDirectory()
+        path = Path(_SCHEMA_DIR.name) / "schema.sqlite3"
+        store = SchemaCopyStore(path)
+        LifecycleStore(store).connection.close()
+        _SCHEMA_PATH = path
+    return _SCHEMA_PATH
+
 
 def reaches_closed(start: str) -> bool:
     seen: set[str] = set()
@@ -75,7 +102,9 @@ class LifecycleMachine(RuleBasedStateMachine):
         self.clock = FakeClock()
         self.accepted = 0
         config = make_config(self.root)
-        state = StateStore(config.state_path)
+        config.state_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(schema_template(), config.state_path)
+        state = SchemaCopyStore(config.state_path)
         self.service = SREService(
             config=config,
             catalog=ServiceCatalog(services=(), default_issue_repo="feocco/homelab-config"),
