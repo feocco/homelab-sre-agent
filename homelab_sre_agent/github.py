@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -13,11 +14,38 @@ from urllib.request import Request, urlopen
 
 from .config import Config
 
+_SECRET_RE = re.compile(r"(?i)\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]+|\bBearer\s+\S+")
+
+
+def public_github_message(details: str) -> str:
+    """Return GitHub's error message with credentials removed.
+
+    The raw body is not logged. Tokens and private keys sometimes appear in
+    upstream error text, and the incident log is copied into GitHub issues.
+    """
+    try:
+        parsed = json.loads(details)
+    except json.JSONDecodeError:
+        parsed = None
+    message = ""
+    if isinstance(parsed, dict) and isinstance(parsed.get("message"), str):
+        message = parsed["message"]
+    if not message:
+        return ""
+    message = _SECRET_RE.sub("[redacted]", message)
+    message = " ".join(message.split())
+    if len(message) > 180:
+        return message[:177] + "..."
+    return message
+
 
 class GitHubAPIError(RuntimeError):
     def __init__(self, status: int, details: str) -> None:
-        super().__init__(f"GitHub API request failed: {status} {details}")
         self.status = status
+        self.details = details
+        summary = public_github_message(details)
+        text = f"HTTP {status} {summary}" if summary else f"HTTP {status}"
+        super().__init__(f"GitHub API request failed: {text}")
 
 
 @dataclass(frozen=True)
@@ -95,6 +123,17 @@ class GitHubAppInstallationAuth:
             self._expires_at = datetime.fromisoformat(expires_at.replace("Z", "+00:00")).timestamp()
             return self._token
 
+    def invalidate(self) -> None:
+        """Drop the cached installation token.
+
+        A token keeps the repository list from the moment it was minted. A
+        repository added to the installation later, including pirate-radio,
+        answers HTTP 403 until the next token is requested.
+        """
+        with self._lock:
+            self._token = None
+            self._expires_at = 0.0
+
     def _make_jwt(self, now: float) -> str:
         import jwt
 
@@ -136,13 +175,17 @@ class GitHubClient:
         dry_run: bool,
         timeout_seconds: float,
         token_provider: Callable[[], str | None] | None = None,
+        invalidate_token: Callable[[], None] | None = None,
     ) -> None:
         self.token = token
         self.token_provider = token_provider
+        self.invalidate_token = invalidate_token
         self.api_url = api_url.rstrip("/")
         self.dry_run = dry_run
         self.timeout_seconds = timeout_seconds
         self.dry_run_actions: list[dict[str, Any]] = []
+        self._auth_lock = threading.Lock()
+        self._token_refresh_exhausted = False
 
     def create_issue(self, *, repo: str, title: str, body: str, labels: list[str]) -> IssueResult:
         if self.dry_run:
@@ -275,6 +318,7 @@ class GitHubClient:
         *,
         expect_json: bool = True,
         not_found_ok: bool = False,
+        allow_refresh: bool = True,
     ) -> Any:
         token = self._auth_token()
         if not token:
@@ -301,7 +345,33 @@ class GitHubClient:
             if not_found_ok and exc.code == 404:
                 return None
             details = exc.read().decode("utf-8", errors="replace")
-            raise GitHubAPIError(exc.code, details) from exc
+            error = GitHubAPIError(exc.code, details)
+            if exc.code == 403 and allow_refresh and self.invalidate_token is not None:
+                with self._auth_lock:
+                    refresh = not self._token_refresh_exhausted
+                    if refresh:
+                        self.invalidate_token()
+                if refresh:
+                    try:
+                        return self._request(
+                            method,
+                            path,
+                            payload,
+                            expect_json=expect_json,
+                            not_found_ok=not_found_ok,
+                            allow_refresh=False,
+                        )
+                    except GitHubAPIError as retry_error:
+                        if retry_error.status == 403:
+                            with self._auth_lock:
+                                self._token_refresh_exhausted = True
+                        raise
+                    except Exception as retry_exc:
+                        # A failed remint must not turn the original 403 into a 500.
+                        with self._auth_lock:
+                            self._token_refresh_exhausted = True
+                        raise error from retry_exc
+            raise error from exc
         if response.status == 204:
             return {}
         if not expect_json or not data:
@@ -317,6 +387,7 @@ class GitHubClient:
 
 def github_client_from_config(config: Config) -> GitHubClient:
     token_provider = None
+    invalidate_token = None
     token = config.github_token
     if config.github_auth_mode == "app":
         missing = [
@@ -339,6 +410,7 @@ def github_client_from_config(config: Config) -> GitHubClient:
                 timeout_seconds=config.http_timeout_seconds,
             )
             token_provider = app_auth.token
+            invalidate_token = app_auth.invalidate
             token = None
     elif config.github_auth_mode != "token":
         raise ValueError("GITHUB_AUTH_MODE must be 'token' or 'app'")
@@ -346,6 +418,7 @@ def github_client_from_config(config: Config) -> GitHubClient:
     return GitHubClient(
         token=token,
         token_provider=token_provider,
+        invalidate_token=invalidate_token,
         api_url=config.github_api_url,
         dry_run=config.dry_run,
         timeout_seconds=config.http_timeout_seconds,

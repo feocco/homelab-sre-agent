@@ -12,7 +12,7 @@ from typing import Any
 
 from .config import Config
 from .docker_logs import DockerLogCollector
-from .github import GitHubAPIError, GitHubClient, IssueResult
+from .github import GitHubAPIError, GitHubClient, IssueResult, public_github_message
 from .lifecycle import CLOSED, DEFAULT_QUIET_HOURS, Lifecycle, LifecycleStore, clean_title
 from .metadata import CatalogUnavailableError, ServiceCatalog, ServiceMetadata
 from .notifications import IssueNotifier
@@ -191,8 +191,12 @@ class SREService:
             title = issue_title(service, incident, state_key)
             labels = sorted({*service.labels, SRE_LABEL, incident.severity.lower()})
             if claim.action == "create_issue":
-                self._ensure_service_labels(service, labels)
-                issue = self.github.find_open_issue_by_title(repo=service.issue_repo, title=title, label=SRE_LABEL)
+                labels = self._ensure_service_labels(service, labels)
+                issue = self.github.find_open_issue_by_title(
+                    repo=service.issue_repo,
+                    title=title,
+                    label=SRE_LABEL if SRE_LABEL in labels else None,
+                )
                 issue_action = "reused"
                 if issue is None:
                     try:
@@ -265,11 +269,13 @@ class SREService:
             if claim.action == "create_issue":
                 self.state.fail_issue_claim(fingerprint=state_key, now=now)
             status = getattr(exc, "status", None)
+            detail = github_failure_text(exc)
             LOGGER.warning(
-                "Recorded incident for %s fingerprint=%s; GitHub sync failed: %s",
+                "Recorded incident for %s fingerprint=%s; GitHub sync failed for %s: %s",
                 service.name,
                 incident.fingerprint[:12],
-                f"HTTP {status}" if status else type(exc).__name__,
+                service.issue_repo,
+                detail,
             )
             return {
                 "ok": True,
@@ -278,6 +284,7 @@ class SREService:
                 "lifecycle": lifecycle.state,
                 "issue": None,
                 "github_error": status or type(exc).__name__,
+                "github_error_detail": f"{service.issue_repo}: {detail}",
                 "diagnostic": {"path": bundle.path, "reference": bundle.reference},
                 "dry_run": self.config.dry_run,
             }
@@ -451,8 +458,8 @@ class SREService:
         digest = hashlib.sha256(signature.encode("utf-8")).hexdigest()
         return f"episode:{service.name}:{digest}"
 
-    def _ensure_service_labels(self, service: ServiceMetadata, labels: tuple[str, ...] | list[str]) -> None:
-        self._ensure_labels(service.issue_repo, labels)
+    def _ensure_service_labels(self, service: ServiceMetadata, labels: tuple[str, ...] | list[str]) -> list[str]:
+        return self._ensure_labels(service.issue_repo, labels)
 
     def _notify_issue_created(
         self,
@@ -478,9 +485,25 @@ class SREService:
         except Exception:
             LOGGER.exception("Failed to send SRE issue notification")
 
-    def _ensure_labels(self, repo: str, labels: tuple[str, ...] | list[str]) -> None:
+    def _ensure_labels(self, repo: str, labels: tuple[str, ...] | list[str]) -> list[str]:
+        usable: list[str] = []
         for label in labels:
-            self.github.ensure_label(repo=repo, name=label, color="ededed", description="Homelab SRE")
+            try:
+                self.github.ensure_label(repo=repo, name=label, color="ededed", description="Homelab SRE")
+            except GitHubAPIError as exc:
+                if exc.status != 403:
+                    raise
+                # Issues:write can still open an issue when label administration
+                # is refused. Dropping the label keeps the sync on this repo.
+                LOGGER.info(
+                    "GitHub refused label %s on %s (%s); filing without it",
+                    label,
+                    repo,
+                    github_failure_text(exc),
+                )
+                continue
+            usable.append(label)
+        return usable
 
     def _observe_lifecycle(
         self, *, family_type: str, fingerprint: str, service: ServiceMetadata, line: str, now: datetime
@@ -562,6 +585,18 @@ class SREService:
             return self.catalog_loader()
         assert self.catalog is not None
         return self.catalog
+
+
+def github_failure_text(exc: BaseException) -> str:
+    if isinstance(exc, GitHubAPIError):
+        message = public_github_message(exc.details)
+        if message:
+            return f"HTTP {exc.status} {message}"
+        return f"HTTP {exc.status}"
+    status = getattr(exc, "status", None)
+    if isinstance(status, int):
+        return f"HTTP {status}"
+    return type(exc).__name__
 
 
 def issue_title(service: ServiceMetadata, incident: Incident, state_key: str) -> str:
