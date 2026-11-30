@@ -1,8 +1,8 @@
 """Hypothesis machine over LifecycleStore and StateStore on a temporary SQLite file.
 
-The reconcile tick is the production sweep (SREService.sweep_lifecycle). A live
-fix is an active suppression that matches the family's service and title, which
-is the signal that sweep reads after a suppression deploy.
+The reconcile_tick rule calls SREService.sweep_lifecycle. A live fix is an active
+suppression that matches the family's service and title. The sweep reads that
+file after a suppression deploy.
 """
 
 from __future__ import annotations
@@ -74,7 +74,6 @@ class LifecycleMachine(RuleBasedStateMachine):
         self.root = Path(self.tmp.name)
         self.clock = FakeClock()
         self.accepted = 0
-        self.tick_owed = False
         config = make_config(self.root)
         state = StateStore(config.state_path)
         self.service = SREService(
@@ -204,10 +203,16 @@ class LifecycleMachine(RuleBasedStateMachine):
     @rule()
     def reconcile_tick(self) -> None:
         item = self._family()
-        if item is not None and item.state == FIXING and self._fix_is_live(item):
-            self.tick_owed = True
+        owed = item is not None and item.state == FIXING and self._fix_is_live(item)
         self.service.sweep_lifecycle()
         self._note_rows()
+        if not owed:
+            return
+        item = self._family()
+        state = None if item is None else item.state
+        assert state == VERIFYING, f"family stuck in {state} after a reconcile tick with a live fix"
+        last = self._rows()[-1]
+        assert (last.from_state, last.to_state) == (FIXING, VERIFYING)
 
     @rule()
     @precondition(lambda self: self._in(VERIFYING))
@@ -260,16 +265,6 @@ class LifecycleMachine(RuleBasedStateMachine):
     @invariant()
     def each_accepted_move_writes_one_row(self) -> None:
         assert len(self._rows()) == self.accepted
-
-    @invariant()
-    def live_fix_reaches_verifying_within_one_tick(self) -> None:
-        if self.tick_owed:
-            item = self._family()
-            state = None if item is None else item.state
-            assert state == VERIFYING, f"family stuck in {state} after a reconcile tick with a live fix"
-            last = self._rows()[-1]
-            assert (last.from_state, last.to_state) == (FIXING, VERIFYING)
-            self.tick_owed = False
 
     @invariant()
     def no_open_state_is_a_dead_end(self) -> None:
