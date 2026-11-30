@@ -21,7 +21,7 @@ flowchart LR
 | `new` | First sighting of a fingerprint | sre-agent, no model call |
 | `triaged` | `noise` or `actionable`, with a reason | incident worker |
 | `fixing` | A pull request is open | incident worker |
-| `verifying` | The fix is deployed; waiting for the quiet window | incident worker |
+| `verifying` | The fix is deployed; waiting for the quiet window | sre-agent sweep when a matching suppression is live, or the incident worker |
 | `closed` | Quiet for the window (default 72 hours), or nothing to fix | sre-agent sweep, or the worker with a reason |
 | `reopened` | Seen again after `verifying` or `closed`; an automatic eval case | sre-agent |
 

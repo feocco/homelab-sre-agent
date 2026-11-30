@@ -32,7 +32,9 @@ This private app repo should keep only examples and the code contract.
 - Hands new and reopened families to the incident worker at
   `SRE_INCIDENT_WORKER_URL`, authenticated with `SRE_WORKER_TOKEN`.
 - Closes verifying families after their quiet window, checked every
-  `SRE_LIFECYCLE_SWEEP_SECONDS`.
+  `SRE_LIFECYCLE_SWEEP_SECONDS`. The same sweep moves a `fixing` family to
+  `verifying` when an active suppression now matches that family, so a merged
+  suppression deploy starts the quiet window without a manual worker call.
 - Skips lines that match an active entry in `SRE_SUPPRESSIONS_PATH`.
 - Serves a read-only incident dashboard at `/incidents` on the same HTTP
   service. Keep this route on the private homelab path.

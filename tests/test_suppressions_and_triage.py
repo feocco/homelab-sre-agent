@@ -197,3 +197,76 @@ class DependencyTitleTests(TestCase):
             ),
             "homelab-functions dependency: homelab.client.HomelabFunctionsError: 500 Internal Server Error",
         )
+
+
+class AdvanceFixingWhenSuppressionLiveTests(TestCase):
+    def setUp(self) -> None:
+        self.h = Harness()
+        self.addCleanup(self.h.tmp.cleanup)
+
+    def _move_to_fixing(self) -> None:
+        self.h.incident()
+        item = self.h.only()
+        now = self.h.clock.now()
+        store = self.h.service.lifecycle
+        store.transition(
+            family_type=item.family_type,
+            fingerprint=item.fingerprint,
+            to_state="triaged",
+            decision="noise",
+            actor="incident-worker",
+            reason="sensor retries on the next poll",
+            now=now,
+        )
+        store.transition(
+            family_type=item.family_type,
+            fingerprint=item.fingerprint,
+            to_state="fixing",
+            actor="incident-worker",
+            reason="PR opened to suppress this line",
+            links={"pr_url": "https://github.com/feocco/homelab-config/pull/110"},
+            now=now,
+        )
+
+    def _write_suppression(self, *, match: str, expires: str = "2026-06-01") -> None:
+        path = self.h.path / "suppressions.yaml"
+        path.write_text(
+            "suppressions:\n"
+            "  - id: plant-sensor-noise\n"
+            "    service: plant-monitor\n"
+            f"    match: {match!r}\n"
+            "    reason: Sensor retries on the next poll\n"
+            f"    expires: {expires}\n",
+            encoding="utf-8",
+        )
+        self.h.service.config = Config(**{**self.h.service.config.__dict__, "suppressions_path": path})
+
+    def test_sweep_moves_fixing_to_verifying_when_a_matching_suppression_is_live(self) -> None:
+        self._move_to_fixing()
+        self._write_suppression(match="sensor read failed")
+
+        self.assertEqual(self.h.service.sweep_lifecycle(), [])
+
+        item = self.h.only()
+        self.assertEqual(item.state, "verifying")
+        self.assertEqual(item.decision, "noise")
+        self.assertEqual(item.links.get("pr_url"), "https://github.com/feocco/homelab-config/pull/110")
+        self.assertEqual(item.links.get("suppression_url"), "https://github.com/feocco/homelab-config/pull/110")
+        last = self.h.service.lifecycle.transitions(item.family_type, item.fingerprint)[-1]
+        self.assertEqual((last.from_state, last.to_state, last.actor), ("fixing", "verifying", "sre-agent"))
+        self.assertIn("plant-sensor-noise", last.reason)
+        self.assertEqual(last.inputs.get("suppression_id"), "plant-sensor-noise")
+
+    def test_sweep_leaves_fixing_when_the_suppression_does_not_match(self) -> None:
+        self._move_to_fixing()
+        self._write_suppression(match="some other service exploded")
+
+        self.assertEqual(self.h.service.sweep_lifecycle(), [])
+        self.assertEqual(self.h.only().state, "fixing")
+
+    def test_sweep_leaves_fixing_when_the_suppression_has_expired(self) -> None:
+        self._move_to_fixing()
+        self._write_suppression(match="sensor read failed", expires="2026-05-01")
+
+        self.assertEqual(self.h.service.sweep_lifecycle(), [])
+        self.assertEqual(self.h.only().state, "fixing")
