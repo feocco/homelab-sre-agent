@@ -5,9 +5,15 @@ import sys
 import threading
 import time
 
+from .availability import (
+    AvailabilityInvestigator,
+    ask_model_cause,
+    ask_worker_cause,
+    prometheus_value,
+)
 from .config import Config
 from .docker_logs import DockerLogCollector
-from .github import github_client_from_config
+from .github import GitHubAPIError, github_client_from_config
 from .metadata import load_catalog
 from .notifications import IssueNotifier
 from .server import SREServer
@@ -24,17 +30,22 @@ def main() -> int:
     )
     state = StateStore(config.state_path)
     github = github_client_from_config(config)
+    logs = DockerLogCollector()
     service = SREService(
         config=config,
         catalog_loader=lambda: load_catalog(config.service_metadata_path, default_issue_repo=config.default_issue_repo),
         state=state,
         github=github,
-        logs=DockerLogCollector(),
+        logs=logs,
         issue_notifier=IssueNotifier() if config.issue_notifications_enabled else None,
         triage_notifier=triage_notifier_from_config(config),
     )
     start_lifecycle_sweeper(config, service)
-    SREServer(config=config, service=service).serve_forever()
+    SREServer(
+        config=config,
+        service=service,
+        availability=availability_investigator(config, state, github, logs),
+    ).serve_forever()
     return 0
 
 
@@ -67,6 +78,66 @@ def start_lifecycle_sweeper(config: Config, service: SREService) -> None:
 
     threading.Thread(target=sweep_forever, name="sre-lifecycle-sweep", daemon=True).start()
     logger.info("Lifecycle sweep every %s seconds", config.lifecycle_sweep_seconds)
+
+
+def availability_investigator(
+    config: Config,
+    state: StateStore,
+    github: object,
+    logs: DockerLogCollector,
+) -> AvailabilityInvestigator:
+    from homelab.client import notify_joe
+
+    def phone(*, title: str, message: str, tag: str) -> bool:
+        try:
+            notify_joe(
+                title,
+                message,
+                tag=tag,
+                group="homelab-availability",
+                feedback=True,
+            )
+        except Exception:
+            logging.getLogger("homelab-sre-agent.availability").exception("Availability phone notification failed")
+            return False
+        return True
+
+    def read_commits(repo: str, path: str | None) -> list[dict[str, str]]:
+        try:
+            return github.list_commits(repo=repo, path=path, limit=3)  # type: ignore[attr-defined]
+        except GitHubAPIError:
+            return []
+
+    def read_deploys() -> list[dict[str, str]]:
+        try:
+            return github.list_workflow_runs(  # type: ignore[attr-defined]
+                repo="feocco/homelab-config",
+                workflow="deploy.yml",
+                limit=3,
+            )
+        except GitHubAPIError:
+            return []
+
+    def query(expr: str) -> str | None:
+        return prometheus_value(config.prometheus_url, expr, timeout=config.http_timeout_seconds)
+
+    return AvailabilityInvestigator(
+        state=state,
+        catalog_loader=lambda: load_catalog(config.service_metadata_path, default_issue_repo=config.default_issue_repo),
+        inspect_container=logs.inspect_container,
+        read_logs=lambda name: logs.collect(container_id=None, container_name=name, tail=40),
+        query_prometheus=query,
+        read_commits=read_commits,
+        read_deploys=read_deploys,
+        ask_worker=lambda evidence: ask_worker_cause(
+            evidence,
+            base_url=config.incident_worker_url,
+            token=config.worker_token,
+            timeout=config.http_timeout_seconds,
+        ),
+        ask_model=lambda evidence: ask_model_cause(evidence, timeout=config.http_timeout_seconds),
+        phone=phone,
+    )
 
 
 if __name__ == "__main__":

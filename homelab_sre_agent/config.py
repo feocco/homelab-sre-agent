@@ -36,6 +36,8 @@ class Config:
     lifecycle_sweep_seconds: int = 900
     incident_worker_url: str | None = None
     suppressions_path: Path | None = None
+    prometheus_url: str = "http://host.docker.internal:9090"
+    functions_token: str | None = None
 
     @classmethod
     def from_env(cls) -> Config:
@@ -70,6 +72,8 @@ class Config:
             lifecycle_sweep_seconds=parse_int("SRE_LIFECYCLE_SWEEP_SECONDS", 900),
             incident_worker_url=optional(os.environ.get("SRE_INCIDENT_WORKER_URL")),
             suppressions_path=Path(os.environ.get("SRE_SUPPRESSIONS_PATH", "/app/config/suppressions.yaml")),
+            prometheus_url=os.environ.get("PROMETHEUS_URL", "http://host.docker.internal:9090").rstrip("/"),
+            functions_token=optional(os.environ.get("HOMELAB_FUNCTIONS_TOKEN")),
         )
 
 

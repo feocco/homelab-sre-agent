@@ -34,7 +34,12 @@ shows the list; `/incidents/family` shows the trail.
 - The watcher detects and delivers. It keeps undelivered incidents in an
   on-disk outbox and retries them.
 - The sre-agent fingerprints, deduplicates, stores, and owns the GitHub issue.
-  A GitHub failure records the incident anyway. It never runs a model.
+  A GitHub failure records the incident anyway. Log incidents do not run a model.
+  A service-availability alert is different: `POST /v1/alerts/availability` reads
+  container state, the probe, and recent commits, then phones one cause. That
+  read can ask a configured model for one sentence. It never restarts a
+  container or starts a deploy. If every source fails, the phone says
+  investigation unavailable.
 - The worker owns judgement. It has no shell or file tools; it can read the
   worker API, record transitions, and brief a cloud agent that opens a PR.
 - Suppressions live in `homelab-config`, each with a reason and an expiry.

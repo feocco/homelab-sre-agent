@@ -243,6 +243,17 @@ class StateStore:
                   last_notification_at TEXT,
                   notification_count INTEGER NOT NULL DEFAULT 0
                 );
+
+                CREATE TABLE IF NOT EXISTS availability_episodes (
+                  episode_key TEXT PRIMARY KEY,
+                  service_name TEXT NOT NULL,
+                  claimed_at TEXT NOT NULL,
+                  firing_notified_at TEXT,
+                  resolve_notified_at TEXT,
+                  resolve_pending INTEGER NOT NULL DEFAULT 0,
+                  cause TEXT,
+                  evidence_json TEXT
+                );
                 """
             )
             self._ensure_column("incidents", "issue_create_claimed_at", "TEXT")
@@ -757,6 +768,46 @@ class StateStore:
             dispatches=tuple(dashboard_dispatch_from_row(item) for item in dispatch_rows),
             approvals=tuple(dashboard_approval_from_row(item) for item in approval_rows),
         )
+
+    def claim_availability_episode(self, episode_key: str, service_name: str, now: datetime) -> bool:
+        with self._lock:
+            cursor = self.connection.execute(
+                """
+                INSERT OR IGNORE INTO availability_episodes (episode_key, service_name, claimed_at)
+                VALUES (?, ?, ?)
+                """,
+                (episode_key, service_name, format_dt(now)),
+            )
+            self.connection.commit()
+            return cursor.rowcount == 1
+
+    def get_availability_episode(self, episode_key: str) -> sqlite3.Row | None:
+        with self._lock:
+            return self.connection.execute(
+                "SELECT * FROM availability_episodes WHERE episode_key = ?",
+                (episode_key,),
+            ).fetchone()
+
+    def update_availability_episode(self, episode_key: str, **fields: object) -> None:
+        allowed = {
+            "firing_notified_at",
+            "resolve_notified_at",
+            "resolve_pending",
+            "cause",
+            "evidence_json",
+        }
+        unknown = set(fields) - allowed
+        if unknown:
+            raise ValueError(f"unknown availability fields: {', '.join(sorted(unknown))}")
+        if not fields:
+            return
+        assignments = ", ".join(f"{name} = ?" for name in fields)
+        with self._lock:
+            self.connection.execute(
+                f"UPDATE availability_episodes SET {assignments} WHERE episode_key = ?",
+                (*fields.values(), episode_key),
+            )
+            self.connection.commit()
 
 
 def incident_from_row(row: sqlite3.Row | None) -> IncidentRecord | None:

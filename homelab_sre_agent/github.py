@@ -267,6 +267,59 @@ class GitHubClient:
             branch=str(head_info.get("ref") or branch),
         )
 
+    def list_commits(self, *, repo: str, path: str | None = None, limit: int = 3) -> list[dict[str, str]]:
+        if not self._auth_token():
+            return []
+        query = f"per_page={max(1, min(limit, 5))}"
+        if path:
+            query += f"&path={quote(path)}"
+        payload = self._request("GET", f"/repos/{repo_path(repo)}/commits?{query}", None)
+        if not isinstance(payload, list):
+            return []
+        commits: list[dict[str, str]] = []
+        for item in payload:
+            if not isinstance(item, dict):
+                continue
+            raw_commit = item.get("commit")
+            commit = raw_commit if isinstance(raw_commit, dict) else {}
+            raw_author = commit.get("author")
+            author = raw_author if isinstance(raw_author, dict) else {}
+            message = str(commit.get("message") or "").splitlines()[0] if commit else ""
+            commits.append(
+                {
+                    "sha": str(item.get("sha") or ""),
+                    "date": str(author.get("date") or ""),
+                    "subject": message,
+                    "url": str(item.get("html_url") or ""),
+                }
+            )
+        return commits
+
+    def list_workflow_runs(self, *, repo: str, workflow: str, limit: int = 3) -> list[dict[str, str]]:
+        if not self._auth_token():
+            return []
+        payload = self._request(
+            "GET",
+            f"/repos/{repo_path(repo)}/actions/workflows/{workflow}/runs?per_page={max(1, min(limit, 5))}",
+            None,
+        )
+        runs = payload.get("workflow_runs") if isinstance(payload, dict) else None
+        if not isinstance(runs, list):
+            return []
+        found: list[dict[str, str]] = []
+        for item in runs:
+            if not isinstance(item, dict):
+                continue
+            found.append(
+                {
+                    "conclusion": str(item.get("conclusion") or item.get("status") or ""),
+                    "date": str(item.get("created_at") or ""),
+                    "url": str(item.get("html_url") or ""),
+                    "sha": str(item.get("head_sha") or ""),
+                }
+            )
+        return found
+
     def _request(
         self,
         method: str,

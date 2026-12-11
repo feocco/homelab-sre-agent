@@ -1,0 +1,611 @@
+"""Read-only investigation for Grafana service-availability alerts.
+
+Grafana posts the alert here first. This module reads container state, probe
+history, and recent commits, asks the incident worker (then a configured model)
+for one cause sentence, and phones Joe once. It never restarts a container or
+starts a deploy. The phone tag matches homelab-functions so the delayed raw
+alert is dropped when this notification lands first.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+
+from .metadata import ServiceCatalog
+from .redact import redact_text
+from .state import StateStore, utc_now
+
+LOGGER = logging.getLogger("homelab-sre-agent.availability")
+
+AVAILABILITY_PATH = "/v1/alerts/availability"
+WORKER_PATH = "/v1/channels/incident/availability"
+GRAFANA_LINK = "https://grafana.home.feocco.com/alerting/grafana/{uid}/view"
+INCIDENTS_LINK = "https://homelab-sre-agent.home.feocco.com/incidents"
+UNAVAILABLE = "investigation unavailable"
+SERVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
+RULE_UID_RE = re.compile(r"^[a-z0-9_]{1,80}$")
+IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+EMAIL_RE = re.compile(r"\b[^@\s]+@[^@\s]+\.[^@\s]+\b")
+GITHUB_LINK_RE = re.compile(r"^https://github\.com/feocco/[A-Za-z0-9_./-]+$")
+
+Phone = Callable[..., bool]
+CauseSource = Callable[[dict[str, Any]], "Cause | None"]
+Inspector = Callable[[str], dict[str, Any]]
+LogReader = Callable[[str], str]
+PromQuery = Callable[[str], str | None]
+CommitReader = Callable[[str, str | None], list[dict[str, str]]]
+DeployReader = Callable[[], list[dict[str, str]]]
+
+
+@dataclass(frozen=True)
+class Cause:
+    kind: str
+    text: str
+
+
+@dataclass(frozen=True)
+class AvailabilityAlert:
+    status: str
+    fingerprint: str
+    starts_at: str
+    service: str
+    summary: str
+    description: str
+    rule_uid: str | None
+    labels: dict[str, str]
+
+    @property
+    def episode_key(self) -> str:
+        return availability_tag(self.fingerprint, self.starts_at, "episode")
+
+    def tag(self, status: str | None = None) -> str:
+        return availability_tag(self.fingerprint, self.starts_at, status or self.status)
+
+
+def availability_tag(fingerprint: str, starts_at: str, status: str) -> str:
+    """Stable phone tag. Keep this in sync with homelab-functions availability_tag."""
+    fp = re.sub(r"[^A-Za-z0-9]", "", fingerprint)[:32] or "unknown"
+    starts = re.sub(r"[^0-9TZ]", "", re.sub(r"\.\d+", "", starts_at.upper()))[:20] or "unknown"
+    kind = status if status in {"firing", "resolved", "episode"} else "firing"
+    return f"avail-{fp}-{starts}-{kind}"
+
+
+def scrub(value: str, *, limit: int = 180) -> str:
+    text = redact_text(value, limit=limit)
+    text = IPV4_RE.sub("<redacted>", text)
+    text = EMAIL_RE.sub("<redacted>", text)
+    return " ".join(text.split())
+
+
+def parse_grafana_webhook(payload: dict[str, Any]) -> list[AvailabilityAlert]:
+    status = str(payload.get("status") or "")
+    alerts = payload.get("alerts")
+    if status not in {"firing", "resolved"} or not isinstance(alerts, list):
+        raise ValueError("Grafana webhook needs status firing or resolved and an alerts list")
+    parsed: list[AvailabilityAlert] = []
+    for item in alerts:
+        if not isinstance(item, dict):
+            continue
+        raw_labels = item.get("labels")
+        labels = raw_labels if isinstance(raw_labels, dict) else {}
+        raw_annotations = item.get("annotations")
+        annotations = raw_annotations if isinstance(raw_annotations, dict) else {}
+        label_text = {str(key): str(value) for key, value in labels.items() if value is not None}
+        service = _service_name(label_text)
+        fingerprint = str(item.get("fingerprint") or "").strip()
+        starts_at = str(item.get("startsAt") or "").strip()
+        if not fingerprint or not starts_at:
+            continue
+        rule_uid = label_text.get("rule_uid")
+        parsed.append(
+            AvailabilityAlert(
+                status=status,
+                fingerprint=fingerprint,
+                starts_at=starts_at,
+                service=service,
+                summary=str(annotations.get("summary") or "A service availability alert is firing."),
+                description=str(annotations.get("description") or ""),
+                rule_uid=rule_uid if rule_uid and RULE_UID_RE.fullmatch(rule_uid) else None,
+                labels=label_text,
+            )
+        )
+    if not parsed:
+        raise ValueError("Grafana webhook did not include an alert with a fingerprint and startsAt")
+    return parsed
+
+
+def _service_name(labels: dict[str, str]) -> str:
+    for key in ("service", "name", "job"):
+        value = labels.get(key, "")
+        if SERVICE_RE.fullmatch(value):
+            return value
+    return "service"
+
+
+class AvailabilityInvestigator:
+    def __init__(
+        self,
+        *,
+        state: StateStore,
+        catalog: ServiceCatalog | None = None,
+        catalog_loader: Callable[[], ServiceCatalog] | None = None,
+        inspect_container: Inspector | None = None,
+        read_logs: LogReader | None = None,
+        query_prometheus: PromQuery | None = None,
+        read_commits: CommitReader | None = None,
+        read_deploys: DeployReader | None = None,
+        ask_worker: CauseSource | None = None,
+        ask_model: CauseSource | None = None,
+        phone: Phone,
+        now_func: Callable[[], datetime] | None = None,
+    ) -> None:
+        self.state = state
+        self.catalog = catalog
+        self.catalog_loader = catalog_loader
+        self.inspect_container = inspect_container
+        self.read_logs = read_logs
+        self.query_prometheus = query_prometheus
+        self.read_commits = read_commits
+        self.read_deploys = read_deploys
+        self.ask_worker = ask_worker
+        self.ask_model = ask_model
+        self.phone = phone
+        self.now_func = now_func or utc_now
+
+    def handle(self, payload: dict[str, Any], *, background: bool = True) -> dict[str, Any]:
+        alerts = parse_grafana_webhook(payload)
+        results = []
+        for alert in alerts:
+            if alert.status == "resolved":
+                results.append(self._handle_resolved(alert, background=background))
+            else:
+                results.append(self._handle_firing(alert, background=background))
+        return {"ok": True, "alerts": results}
+
+    def _handle_firing(self, alert: AvailabilityAlert, *, background: bool) -> dict[str, Any]:
+        claimed = self.state.claim_availability_episode(alert.episode_key, alert.service, self.now_func())
+        if not claimed:
+            row = self.state.get_availability_episode(alert.episode_key)
+            if row is None or row["firing_notified_at"]:
+                return {"service": alert.service, "status": "duplicate", "tag": alert.tag("firing")}
+        if background:
+            threading.Thread(
+                target=self._investigate_and_notify,
+                args=(alert,),
+                name=f"availability-{alert.service}",
+                daemon=True,
+            ).start()
+            return {"service": alert.service, "status": "accepted", "tag": alert.tag("firing")}
+        self._investigate_and_notify(alert)
+        return {"service": alert.service, "status": "notified", "tag": alert.tag("firing")}
+
+    def _handle_resolved(self, alert: AvailabilityAlert, *, background: bool) -> dict[str, Any]:
+        self.state.claim_availability_episode(alert.episode_key, alert.service, self.now_func())
+        row = self.state.get_availability_episode(alert.episode_key)
+        if row is not None and row["resolve_notified_at"]:
+            return {"service": alert.service, "status": "duplicate", "tag": alert.tag("resolved")}
+        if row is not None and row["firing_notified_at"]:
+            self._send_resolve(alert)
+            return {"service": alert.service, "status": "resolved", "tag": alert.tag("resolved")}
+        self.state.update_availability_episode(alert.episode_key, resolve_pending=1)
+        if not background:
+            return {"service": alert.service, "status": "resolve_pending", "tag": alert.tag("resolved")}
+        return {"service": alert.service, "status": "resolve_pending", "tag": alert.tag("resolved")}
+
+    def _investigate_and_notify(self, alert: AvailabilityAlert) -> None:
+        try:
+            evidence = collect_evidence(
+                alert,
+                catalog=self._catalog(),
+                inspect_container=self.inspect_container,
+                read_logs=self.read_logs,
+                query_prometheus=self.query_prometheus,
+                read_commits=self.read_commits,
+                read_deploys=self.read_deploys,
+            )
+            cause = self._cause(evidence)
+            self.state.update_availability_episode(
+                alert.episode_key,
+                cause=cause.text if cause else None,
+                evidence_json=json.dumps(evidence, sort_keys=True)[:8000],
+            )
+            message = unavailable_message(alert) if cause is None else firing_message(alert, cause, evidence)
+            sent = self.phone(
+                title=f"Homelab: {alert.service} down",
+                message=message,
+                tag=alert.tag("firing"),
+            )
+            if sent:
+                self.state.update_availability_episode(
+                    alert.episode_key,
+                    firing_notified_at=self.now_func().isoformat(timespec="seconds"),
+                )
+            row = self.state.get_availability_episode(alert.episode_key)
+            if sent and row is not None and row["resolve_pending"] and not row["resolve_notified_at"]:
+                self._send_resolve(alert)
+        except Exception:
+            LOGGER.exception("Availability investigation failed for %s", alert.service)
+            self._send_unavailable(alert)
+
+    def _cause(self, evidence: dict[str, Any]) -> Cause | None:
+        for ask in (self.ask_worker, self.ask_model):
+            if ask is None:
+                continue
+            try:
+                found = ask(evidence)
+            except Exception:
+                LOGGER.info("Availability cause source failed for %s", evidence.get("service"))
+                continue
+            if found is not None and found.text:
+                return Cause(
+                    kind=found.kind if found.kind in {"concrete", "suspected"} else "suspected",
+                    text=scrub(found.text, limit=240),
+                )
+        return cause_from_evidence(evidence)
+
+    def _send_resolve(self, alert: AvailabilityAlert) -> None:
+        sent = self.phone(
+            title=f"Homelab: {alert.service} is back",
+            message=f"{alert.service} is back.",
+            tag=alert.tag("resolved"),
+        )
+        if sent:
+            self.state.update_availability_episode(
+                alert.episode_key,
+                resolve_notified_at=self.now_func().isoformat(timespec="seconds"),
+                resolve_pending=0,
+            )
+
+    def _send_unavailable(self, alert: AvailabilityAlert) -> None:
+        sent = self.phone(
+            title=f"Homelab: {alert.service} down",
+            message=unavailable_message(alert),
+            tag=alert.tag("firing"),
+        )
+        if sent:
+            self.state.update_availability_episode(
+                alert.episode_key,
+                firing_notified_at=self.now_func().isoformat(timespec="seconds"),
+            )
+
+    def _catalog(self) -> ServiceCatalog | None:
+        if self.catalog is not None:
+            return self.catalog
+        if self.catalog_loader is None:
+            return None
+        try:
+            return self.catalog_loader()
+        except Exception:
+            LOGGER.info("Service catalog unavailable during availability investigation")
+            return None
+
+
+def collect_evidence(
+    alert: AvailabilityAlert,
+    *,
+    catalog: ServiceCatalog | None,
+    inspect_container: Inspector | None,
+    read_logs: LogReader | None,
+    query_prometheus: PromQuery | None,
+    read_commits: CommitReader | None,
+    read_deploys: DeployReader | None,
+) -> dict[str, Any]:
+    meta = _metadata(catalog, alert.service)
+    containers = meta[0] if meta else (alert.service,)
+    source_repo = meta[1] if meta else None
+    deploy_path = meta[2] if meta else f"services/{alert.service}"
+    container = _first_container(containers, inspect_container)
+    last_log = ""
+    if container and container.get("status") not in {None, "absent", "unavailable"} and read_logs is not None:
+        try:
+            last_log = _last_line(read_logs(str(container.get("name") or alert.service)))
+        except Exception:
+            last_log = ""
+    probe_success = _query(
+        query_prometheus, f'probe_success{{job="blackbox-http",service="{alert.service}"}}', alert.service
+    )
+    probe_status = _query(
+        query_prometheus,
+        f'probe_http_status_code{{job="blackbox-http",service="{alert.service}"}}',
+        alert.service,
+    )
+    app_commit = _first_commit(read_commits, source_repo, None)
+    config_commit = _first_commit(read_commits, "feocco/homelab-config", deploy_path)
+    deploy = _latest_deploy(read_deploys)
+    return {
+        "service": alert.service,
+        "summary": scrub(alert.summary, limit=200),
+        "container": container,
+        "probe_success": probe_success,
+        "probe_http_status": probe_status,
+        "last_log": last_log,
+        "app_commit": app_commit,
+        "config_commit": config_commit,
+        "deploy_run": deploy,
+    }
+
+
+def cause_from_evidence(evidence: dict[str, Any]) -> Cause | None:
+    service = str(evidence.get("service") or "service")
+    container = evidence.get("container") if isinstance(evidence.get("container"), dict) else None
+    status_code = evidence.get("probe_http_status")
+    if container:
+        status = str(container.get("status") or "")
+        exit_code = container.get("exit_code")
+        restarts = container.get("restart_count")
+        restart_text = f", {restarts} restarts" if isinstance(restarts, int) and restarts else ""
+        if status == "absent":
+            return Cause("concrete", f"container {service} is not on this host, so nothing answers its health check.")
+        if status not in {"running", "unavailable", ""} and container.get("oom_killed"):
+            code = exit_code if isinstance(exit_code, int) else "unknown"
+            return Cause("concrete", f"container {service} was OOM-killed (exit {code}{restart_text}).")
+        if status not in {"running", "unavailable", "", "unknown"}:
+            code = exit_code if isinstance(exit_code, int) else "unknown"
+            return Cause("concrete", f"container {service} exited with code {code}{restart_text}.")
+        if status == "running" and status_code not in {None, "", "0", "200"}:
+            return Cause("concrete", f"container {service} is running and the probe got HTTP {status_code}.")
+        if status == "running" and str(evidence.get("probe_success") or "") == "0":
+            return Cause("suspected", f"container {service} is running but the health probe is failing.")
+    if status_code not in {None, "", "0", "200"}:
+        return Cause("concrete", f"{service} failed its health probe with HTTP {status_code}.")
+    if str(evidence.get("probe_success") or "") == "0":
+        return Cause("suspected", f"{service} is failing its health probe.")
+    return None
+
+
+def firing_message(alert: AvailabilityAlert, cause: Cause, evidence: dict[str, Any]) -> str:
+    label = "Cause" if cause.kind == "concrete" else "Suspected cause"
+    lines = [f"{alert.service} is down.", f"{label}: {scrub(cause.text, limit=240)}"]
+    evidence_lines = _evidence_lines(evidence)
+    if evidence_lines:
+        lines.append("Evidence: " + "; ".join(evidence_lines))
+    lines.extend(_links(alert, evidence))
+    return "\n".join(lines)
+
+
+def unavailable_message(alert: AvailabilityAlert) -> str:
+    lines = [f"{alert.service}: {scrub(alert.summary, limit=200)}"]
+    if alert.description:
+        lines.append(scrub(alert.description, limit=300))
+    lines.append(UNAVAILABLE)
+    return "\n".join(lines)
+
+
+def _evidence_lines(evidence: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    if evidence.get("probe_http_status") not in {None, "", "0"}:
+        lines.append(f"probe HTTP {evidence['probe_http_status']}")
+    elif str(evidence.get("probe_success") or "") == "0":
+        lines.append("probe failing")
+    last_log = evidence.get("last_log")
+    if isinstance(last_log, str) and last_log:
+        lines.append(f"last log: {last_log}")
+    for key, label in (("app_commit", "app commit"), ("config_commit", "config commit")):
+        commit = evidence.get(key)
+        if isinstance(commit, dict) and commit.get("sha"):
+            when = commit.get("date") or "unknown date"
+            lines.append(f"{label} {commit['sha']} {when}")
+    deploy = evidence.get("deploy_run")
+    if isinstance(deploy, dict) and deploy.get("conclusion"):
+        lines.append(f"latest deploy {deploy['conclusion']} {deploy.get('date') or ''}".strip())
+    return lines[:5]
+
+
+def _links(alert: AvailabilityAlert, evidence: dict[str, Any]) -> list[str]:
+    links = []
+    if alert.rule_uid:
+        links.append(GRAFANA_LINK.format(uid=alert.rule_uid))
+    links.append(INCIDENTS_LINK)
+    deploy = evidence.get("deploy_run")
+    if isinstance(deploy, dict) and isinstance(deploy.get("url"), str) and GITHUB_LINK_RE.match(deploy["url"]):
+        links.append(deploy["url"])
+    return links
+
+
+def _metadata(catalog: ServiceCatalog | None, service: str) -> tuple[tuple[str, ...], str | None, str | None] | None:
+    if catalog is None:
+        return None
+    for item in catalog.services:
+        if item.name == service or service in item.containers:
+            names = item.containers or (service,)
+            return names, item.source_repo, item.deploy_path or f"services/{item.name}"
+    return None
+
+
+def _first_container(names: tuple[str, ...], inspect_container: Inspector | None) -> dict[str, Any] | None:
+    if inspect_container is None:
+        return None
+    found: dict[str, Any] | None = None
+    for name in names:
+        try:
+            inspected = inspect_container(name)
+        except Exception:
+            continue
+        if not isinstance(inspected, dict):
+            continue
+        found = inspected
+        if inspected.get("status") not in {"absent", "unavailable"}:
+            return inspected
+    return found
+
+
+def _query(query_prometheus: PromQuery | None, expr: str, service: str) -> str | None:
+    if query_prometheus is None or not SERVICE_RE.fullmatch(service):
+        return None
+    try:
+        value = query_prometheus(expr)
+    except Exception:
+        return None
+    if value is None:
+        return None
+    return scrub(str(value), limit=16) or None
+
+
+def _first_commit(read_commits: CommitReader | None, repo: str | None, path: str | None) -> dict[str, str] | None:
+    if read_commits is None or not repo or not repo.startswith("feocco/"):
+        return None
+    try:
+        commits = read_commits(repo, path)
+    except Exception:
+        return None
+    if not commits:
+        return None
+    commit = commits[0]
+    sha = re.sub(r"[^0-9a-f]", "", str(commit.get("sha") or "").lower())[:7]
+    if not sha:
+        return None
+    return {
+        "sha": sha,
+        "date": str(commit.get("date") or "")[:10],
+        "subject": scrub(str(commit.get("subject") or ""), limit=80),
+        "url": str(commit.get("url") or ""),
+    }
+
+
+def _latest_deploy(read_deploys: DeployReader | None) -> dict[str, str] | None:
+    if read_deploys is None:
+        return None
+    try:
+        runs = read_deploys()
+    except Exception:
+        return None
+    if not runs:
+        return None
+    run = runs[0]
+    url = str(run.get("url") or "")
+    return {
+        "conclusion": scrub(str(run.get("conclusion") or "unknown"), limit=20),
+        "date": str(run.get("date") or "")[:10],
+        "url": url if GITHUB_LINK_RE.match(url) else "",
+        "sha": re.sub(r"[^0-9a-f]", "", str(run.get("sha") or "").lower())[:7],
+    }
+
+
+def _last_line(text: str) -> str:
+    for line in reversed(text.splitlines()):
+        cleaned = scrub(line, limit=140)
+        if cleaned:
+            return cleaned
+    return ""
+
+
+def ask_worker_cause(
+    evidence: dict[str, Any],
+    *,
+    base_url: str | None,
+    token: str | None,
+    timeout: float,
+    opener: Callable[..., Any] = urlopen,
+) -> Cause | None:
+    if not base_url or not token:
+        return None
+    body = json.dumps({"evidence": evidence}).encode("utf-8")
+    request = Request(
+        f"{base_url.rstrip('/')}{WORKER_PATH}",
+        data=body,
+        method="POST",
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+    )
+    try:
+        with opener(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except (HTTPError, URLError, TimeoutError, json.JSONDecodeError, OSError):
+        return None
+    return _cause_from_payload(payload)
+
+
+def ask_model_cause(
+    evidence: dict[str, Any],
+    *,
+    timeout: float,
+    opener: Callable[..., Any] = urlopen,
+) -> Cause | None:
+    key = os.environ.get("AVAILABILITY_LLM_API_KEY") or os.environ.get("XAI_API_KEY")
+    if key is None or not key.strip() or key.strip() == "replace_me":
+        return None
+    base = os.environ.get("AVAILABILITY_LLM_BASE_URL", "https://api.x.ai/v1").rstrip("/")
+    model = os.environ.get("AVAILABILITY_MODEL", "grok-4.7")
+    prompt = (
+        "Investigate this homelab outage. Reply with JSON only: "
+        '{"kind":"concrete" or "suspected","cause":"one sentence naming the service and the reason"}. '
+        "kind is concrete only when the evidence shows the reason directly. "
+        "Do not include addresses, tokens, or hostnames outside home.feocco.com. "
+        "You cannot restart or deploy anything.\n" + json.dumps(evidence, sort_keys=True)
+    )
+    body = json.dumps(
+        {
+            "model": model,
+            "temperature": 0,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+    ).encode("utf-8")
+    request = Request(
+        f"{base}/chat/completions",
+        data=body,
+        method="POST",
+        headers={"Authorization": f"Bearer {key.strip()}", "Content-Type": "application/json"},
+    )
+    try:
+        with opener(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except (HTTPError, URLError, TimeoutError, json.JSONDecodeError, OSError):
+        return None
+    content = ""
+    choices = payload.get("choices") if isinstance(payload, dict) else None
+    if isinstance(choices, list) and choices:
+        message = choices[0].get("message") if isinstance(choices[0], dict) else None
+        if isinstance(message, dict):
+            content = str(message.get("content") or "")
+    return _cause_from_text(content)
+
+
+def _cause_from_payload(payload: Any) -> Cause | None:
+    if not isinstance(payload, dict):
+        return None
+    return _cause_from_mapping(payload)
+
+
+def _cause_from_text(content: str) -> Cause | None:
+    text = content.strip()
+    if text.startswith("```"):
+        text = text.strip("`")
+        text = text.removeprefix("json").strip()
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    return _cause_from_mapping(payload)
+
+
+def _cause_from_mapping(payload: dict[str, Any]) -> Cause | None:
+    cause = scrub(str(payload.get("cause") or ""), limit=240)
+    if len(cause) < 8:
+        return None
+    kind = str(payload.get("kind") or "suspected")
+    if kind not in {"concrete", "suspected"}:
+        kind = "suspected"
+    return Cause(kind, cause)
+
+
+def prometheus_value(base_url: str, expr: str, *, timeout: float, opener: Callable[..., Any] = urlopen) -> str | None:
+    request = Request(f"{base_url.rstrip('/')}/api/v1/query?query={quote(expr)}", method="GET")
+    with opener(request, timeout=timeout) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+    result = payload.get("data", {}).get("result", []) if isinstance(payload, dict) else []
+    if not result or not isinstance(result, list):
+        return None
+    value = result[0].get("value") if isinstance(result[0], dict) else None
+    if not isinstance(value, list) or len(value) < 2:
+        return None
+    return str(value[1])

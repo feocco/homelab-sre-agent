@@ -11,6 +11,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import worker_api
+from .availability import AvailabilityInvestigator
 from .config import Config
 from .dashboard import render_family_from_state, render_index_from_state
 from .lifecycle import TransitionError
@@ -26,19 +27,26 @@ class RequestBodyError(ValueError):
 
 
 class SREServer:
-    def __init__(self, *, config: Config, service: SREService) -> None:
+    def __init__(
+        self,
+        *,
+        config: Config,
+        service: SREService,
+        availability: AvailabilityInvestigator | None = None,
+    ) -> None:
         self.config = config
         self.service = service
+        self.availability = availability
         self.httpd: ThreadingHTTPServer | None = None
         self.thread: threading.Thread | None = None
 
     def serve_forever(self) -> None:
-        handler = self._handler()
+        handler = self._handler(self.availability)
         self.httpd = ThreadingHTTPServer((self.config.service_host, self.config.service_port), handler)
         LOGGER.info("SRE server listening on %s:%s", self.config.service_host, self.config.service_port)
         self.httpd.serve_forever()
 
-    def _handler(self):
+    def _handler(self, availability: AvailabilityInvestigator | None = None):
         config = self.config
         service = self.service
 
@@ -84,10 +92,14 @@ class SREServer:
                 write_json(self, HTTPStatus.NOT_FOUND, {"error": "not found"})
 
             def do_POST(self) -> None:
-                if urlsplit(self.path).path.startswith("/v1/worker/"):
-                    handle_worker(self, "POST", urlsplit(self.path).path, "")
+                path = urlsplit(self.path).path
+                if path.startswith("/v1/worker/"):
+                    handle_worker(self, "POST", path, "")
                     return
-                if urlsplit(self.path).path != "/v1/incidents":
+                if path == "/v1/alerts/availability":
+                    handle_availability(self)
+                    return
+                if path != "/v1/incidents":
                     write_json(self, HTTPStatus.NOT_FOUND, {"error": "not found"})
                     return
                 if config.incident_token and not authorized(self.headers.get("Authorization"), config.incident_token):
@@ -111,6 +123,28 @@ class SREServer:
 
             def log_message(self, format: str, *args: Any) -> None:
                 LOGGER.debug(format, *args)
+
+        def handle_availability(handler: BaseHTTPRequestHandler) -> None:
+            if availability is None:
+                write_json(handler, HTTPStatus.NOT_FOUND, {"error": "not found"})
+                return
+            if not bearer_ok(handler.headers.get("Authorization"), config.incident_token, config.functions_token):
+                write_json(handler, HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+                return
+            try:
+                payload = read_json_body(handler)
+                result = availability.handle(payload)
+            except RequestBodyError as exc:
+                write_json(handler, HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(exc)})
+                return
+            except ValueError as exc:
+                write_json(handler, HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(exc)})
+                return
+            except Exception:
+                LOGGER.exception("Availability alert handling failed")
+                write_json(handler, HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "availability handling failed"})
+                return
+            write_json(handler, HTTPStatus.ACCEPTED, result)
 
         def handle_worker(handler: BaseHTTPRequestHandler, method: str, path: str, query: str) -> None:
             if not config.worker_token:
@@ -145,6 +179,13 @@ class SREServer:
             write_json(handler, HTTPStatus.NOT_FOUND, {"error": "not found"})
 
         return Handler
+
+
+def bearer_ok(header: str | None, *tokens: str | None) -> bool:
+    configured = [token for token in tokens if token]
+    if not configured:
+        return True
+    return any(authorized(header, token) for token in configured)
 
 
 def authorized(header: str | None, expected: str) -> bool:
@@ -257,6 +298,11 @@ def docs_page(config: Config) -> str:
   <section class="endpoint">
     <div><span class="method">GET</span><code>/health</code></div>
     <p>Returns a small JSON health response and whether dry-run mode is active.</p>
+  </section>
+
+  <section class="endpoint">
+    <div><span class="method">POST</span><code>/v1/alerts/availability</code></div>
+    <p>Accepts a Grafana availability alert, reads container and probe evidence, and phones one cause. It does not restart or deploy.</p>
   </section>
 
   <section class="endpoint">
@@ -433,6 +479,28 @@ def openapi_document() -> dict[str, Any]:
                         "404": {
                             "description": "No matching family exists.",
                             "content": {"text/html": {"schema": {"type": "string"}}},
+                        },
+                    },
+                }
+            },
+            "/v1/alerts/availability": {
+                "post": {
+                    "summary": "Investigate one Grafana availability alert",
+                    "description": (
+                        "Accepts a Grafana webhook for a service-availability alert. "
+                        "Reads container state, probe history, and recent commits, then phones one cause. "
+                        "Authorization uses the incident token or the homelab-functions token."
+                    ),
+                    "security": [{"bearerAuth": []}],
+                    "responses": {
+                        "202": {"description": "Alert accepted for investigation."},
+                        "401": {
+                            "description": "Bearer token missing or invalid.",
+                            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorResponse"}}},
+                        },
+                        "422": {
+                            "description": "The body is not a Grafana availability webhook.",
+                            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorResponse"}}},
                         },
                     },
                 }
