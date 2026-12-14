@@ -59,6 +59,7 @@ KIND_BY_RULE = {
 ROOT_DISK_FILTER = '{mountpoint=~"/|/System/Volumes/Data"}'
 DEPLOY_WINDOW = timedelta(minutes=45)
 REPAGE_AFTER = timedelta(hours=3, minutes=45)
+DEPLOY_RESTART_QUIET = timedelta(minutes=15)
 
 
 @dataclass(frozen=True)
@@ -184,6 +185,7 @@ class AvailabilityInvestigator:
         ask_worker: CauseSource | None = None,
         ask_model: CauseSource | None = None,
         phone: Phone,
+        record_ledger: Phone | None = None,
         now_func: Callable[[], datetime] | None = None,
     ) -> None:
         self.state = state
@@ -198,6 +200,7 @@ class AvailabilityInvestigator:
         self.ask_worker = ask_worker
         self.ask_model = ask_model
         self.phone = phone
+        self.record_ledger = record_ledger
         self.now_func = now_func or utc_now
 
     def handle(self, payload: dict[str, Any], *, background: bool = True) -> dict[str, Any]:
@@ -269,6 +272,8 @@ class AvailabilityInvestigator:
                 evidence_json=json.dumps(evidence, sort_keys=True)[:8000],
             )
             message = unavailable_message(alert) if cause is None else firing_message(alert, cause, evidence)
+            if self._quiet_deploy_restart(alert, evidence) and self._record_quietly(alert, message):
+                return
             sent = self.phone(
                 title=alert.title,
                 message=message,
@@ -285,6 +290,51 @@ class AvailabilityInvestigator:
         except Exception:
             LOGGER.exception("Availability investigation failed for %s", alert.service)
             self._send_unavailable(alert)
+
+    def _quiet_deploy_restart(self, alert: AvailabilityAlert, evidence: dict[str, Any]) -> bool:
+        """A restart alert for a container a deploy recreated, healthy and running now, does not page.
+
+        It stays quiet only when a deploy run started within the last 15 minutes and
+        within 45 minutes before the container's latest start, Docker did not restart
+        the container (restart count above 0 is a crash), and no health check or probe
+        says it is unhealthy. Anything else still pages.
+        """
+        if alert.kind != "restart" or self.record_ledger is None:
+            return False
+        container = evidence.get("container")
+        if not isinstance(container, dict) or container.get("status") != "running":
+            return False
+        restarts = container.get("restart_count")
+        if isinstance(restarts, int) and restarts > 0:
+            return False
+        if container.get("health") not in (None, "", "healthy"):
+            return False
+        if str(evidence.get("probe_success") or "") == "0":
+            return False
+        deploy = evidence.get("restart_deploy")
+        if not isinstance(deploy, dict):
+            return False
+        started = _parse_time(deploy.get("at"))
+        if started is None:
+            return False
+        age = self.now_func() - started
+        return timedelta(0) <= age <= DEPLOY_RESTART_QUIET
+
+    def _record_quietly(self, alert: AvailabilityAlert, message: str) -> bool:
+        """Write the ledger row without a push, so the raw fallback is deduped too."""
+        assert self.record_ledger is not None
+        try:
+            recorded = self.record_ledger(title=alert.title, message=message, tag=alert.tag("firing"))
+        except Exception:
+            LOGGER.exception("Recording a quiet deploy restart failed for %s", alert.service)
+            return False
+        if recorded:
+            self.state.update_availability_episode(
+                alert.episode_key,
+                firing_notified_at=self.now_func().isoformat(timespec="seconds"),
+            )
+            LOGGER.info("Deploy restart of %s recorded without a phone push", alert.service)
+        return bool(recorded)
 
     def _cause(self, evidence: dict[str, Any]) -> Cause | None:
         for ask in (self.ask_worker, self.ask_model):

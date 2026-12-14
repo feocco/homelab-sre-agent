@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import json
 import logging
+import os
 import sys
 import threading
 import time
+from urllib.request import Request, urlopen
 
 from .availability import (
     AvailabilityInvestigator,
@@ -121,8 +124,32 @@ def availability_investigator(
     def query(expr: str) -> str | None:
         return prometheus_value(config.prometheus_url, expr, timeout=config.http_timeout_seconds)
 
+    def record_ledger(*, title: str, message: str, tag: str) -> bool:
+        """Claim the alert tag in the homelab-functions ledger without pushing to the phone."""
+        base = os.environ.get("HOMELAB_FUNCTIONS_URL", "").rstrip("/")
+        token = config.functions_token
+        if not base or not token:
+            return False
+        body = json.dumps(
+            {"title": title, "message": message, "tag": tag, "group": "homelab-availability", "record_only": True}
+        ).encode("utf-8")
+        request = Request(
+            f"{base}/v1/notify/joe",
+            data=body,
+            method="POST",
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        )
+        try:
+            with urlopen(request, timeout=config.http_timeout_seconds) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except Exception:
+            logging.getLogger("homelab-sre-agent.availability").exception("Ledger-only record failed")
+            return False
+        return isinstance(payload, dict) and payload.get("status") in {"recorded", "deduped"}
+
     return AvailabilityInvestigator(
         state=state,
+        record_ledger=record_ledger,
         catalog_loader=lambda: load_catalog(config.service_metadata_path, default_issue_repo=config.default_issue_repo),
         inspect_container=logs.inspect_container,
         read_logs=lambda name: logs.collect(container_id=None, container_name=name, tail=40),

@@ -71,6 +71,9 @@ class DockerLogCollector:
             "oom_killed": bool(state.get("OOMKilled")),
             "restart_count": restart_count if isinstance(restart_count, int) else None,
             "started_at": _short(state.get("StartedAt")),
+            "health": str((state.get("Health") or {}).get("Status") or "")
+            if isinstance(state.get("Health"), dict)
+            else "",
             "finished_at": _short(state.get("FinishedAt")),
         }
 
