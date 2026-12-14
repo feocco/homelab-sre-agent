@@ -58,6 +58,7 @@ KIND_BY_RULE = {
 }
 ROOT_DISK_FILTER = '{mountpoint=~"/|/System/Volumes/Data"}'
 DEPLOY_WINDOW = timedelta(minutes=45)
+REPAGE_AFTER = timedelta(hours=3, minutes=45)
 
 
 @dataclass(frozen=True)
@@ -213,7 +214,7 @@ class AvailabilityInvestigator:
         claimed = self.state.claim_availability_episode(alert.episode_key, alert.service, self.now_func())
         if not claimed:
             row = self.state.get_availability_episode(alert.episode_key)
-            if row is None or row["firing_notified_at"]:
+            if row is None or (row["firing_notified_at"] and not self._repage_due(row["firing_notified_at"])):
                 return {"service": alert.service, "status": "duplicate", "tag": alert.tag("firing")}
         if background:
             threading.Thread(
@@ -225,6 +226,14 @@ class AvailabilityInvestigator:
             return {"service": alert.service, "status": "accepted", "tag": alert.tag("firing")}
         self._investigate_and_notify(alert)
         return {"service": alert.service, "status": "notified", "tag": alert.tag("firing")}
+
+    def _repage_due(self, notified_at: str) -> bool:
+        """Grafana repeats a firing alert every 4 hours. Investigate it again once the last push is that old.
+
+        homelab-functions decides whether the phone rings: an answered episode never pages again.
+        """
+        notified = _parse_time(notified_at)
+        return notified is not None and self.now_func() - notified >= REPAGE_AFTER
 
     def _handle_resolved(self, alert: AvailabilityAlert, *, background: bool) -> dict[str, Any]:
         if alert.kind in {"restart", "oom"}:
@@ -580,27 +589,28 @@ def restart_cause(service: str, evidence: dict[str, Any], container: dict[str, A
     started = _parse_time(container.get("started_at"))
     alerted = _parse_time(evidence.get("alert_started_at"))
     restarts = container.get("restart_count")
+    oom = evidence.get("kind") == "oom"
     when = ""
     if started is not None and alerted is not None:
         minutes = max(0, round((alerted - started).total_seconds() / 60))
         when = f" {minutes} min before this alert" if minutes else " just before this alert"
     if isinstance(restarts, int) and restarts > 0:
-        return Cause(
-            "concrete",
-            f"{service} crashed and Docker restarted it {restarts} times; the latest start was{when or ' recent'}.",
-        )
+        what = "was OOM-killed and Docker restarted it" if oom else "crashed and Docker restarted it"
+        return Cause("concrete", f"{service} {what} {restarts} times; the latest start was{when or ' recent'}.")
     deploy = evidence.get("restart_deploy")
     if isinstance(deploy, dict):
         minutes = deploy.get("minutes_before_start")
+        lead = "OOM alert: " if oom else ""
         return Cause(
-            "concrete",
-            f"{service} was recreated {minutes} min after a deploy run started ({deploy.get('conclusion')}), so this restart came from that deploy.",
+            "suspected",
+            f"{lead}{service} was recreated {minutes} min after a deploy run started ({deploy.get('conclusion')}), so this restart most likely came from that deploy.",
         )
     if started is None:
         return None
+    lead = "OOM alert: " if oom else ""
     return Cause(
         "suspected",
-        f"{service} was recreated{when}, with no crash restarts and no deploy run near it, so a manual recreate or a Docker or host restart is likely.",
+        f"{lead}{service} was recreated{when}, with no crash restarts and no deploy run near it, so a manual recreate or a Docker or host restart is likely.",
     )
 
 

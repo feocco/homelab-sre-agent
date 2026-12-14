@@ -5,10 +5,12 @@ from typing import Any
 
 import docker
 
+DOCKER_TIMEOUT_SECONDS = 10
+
 
 class DockerLogCollector:
-    def __init__(self, docker_client: Any | None = None) -> None:
-        self.docker_client = docker_client or docker.from_env()
+    def __init__(self, docker_client: Any | None = None, *, timeout_seconds: int = DOCKER_TIMEOUT_SECONDS) -> None:
+        self.docker_client = docker_client or docker.from_env(timeout=timeout_seconds)
 
     def collect(
         self,

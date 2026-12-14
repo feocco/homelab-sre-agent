@@ -5,6 +5,7 @@ import os
 import tempfile
 import threading
 import time
+from datetime import UTC, datetime, timedelta
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import TestCase
@@ -361,7 +362,7 @@ class RestartAndDiskTests(TestCase):
         self.assertEqual(phone.calls[0]["title"], "Homelab: homebox restarted")
         message = phone.calls[0]["message"]
         self.assertIn("homebox restarted.", message)
-        self.assertIn("Cause: homebox was recreated 8 min after a deploy run started (success)", message)
+        self.assertIn("Suspected cause: homebox was recreated 8 min after a deploy run started (success)", message)
         self.assertIn("https://github.com/feocco/homelab-config/actions/runs/1", message)
         self.assertNotIn("investigation unavailable", message)
 
@@ -391,6 +392,66 @@ class RestartAndDiskTests(TestCase):
         result = agent.handle(resolved, background=False)
         self.assertEqual(result["alerts"][0]["status"], "no_resolve_notice")
         self.assertEqual(phone.calls, [])
+
+    OOM = grafana_alert("homelab_container_oom", alertname="Container OOM killed", service="homebox")
+
+    def test_oom_alert_names_the_oom_in_title_and_cause(self) -> None:
+        phone = run_one(self.OOM, inspect_container=lambda _name: running("2026-12-11T01:20:00Z", restarts=2))
+        self.assertEqual(phone.calls[0]["title"], "Homelab: homebox OOM-killed")
+        message = phone.calls[0]["message"]
+        self.assertIn("homebox was OOM-killed.", message)
+        self.assertIn("Cause: homebox was OOM-killed and Docker restarted it 2 times", message)
+
+    def test_oom_alert_after_a_deploy_says_oom_alert_and_stays_suspected(self) -> None:
+        phone = run_one(
+            self.OOM,
+            inspect_container=lambda _name: running("2026-12-11T01:12:30Z"),
+            read_deploys=lambda: [{"conclusion": "success", "date": "2026-12-11T01:05:00Z", "url": "", "sha": ""}],
+        )
+        self.assertIn(
+            "Suspected cause: OOM alert: homebox was recreated 8 min after a deploy run", phone.calls[0]["message"]
+        )
+
+    def test_oom_resolution_sends_nothing(self) -> None:
+        phone = RecordingPhone()
+        agent, _state = investigator(phone)
+        self.addCleanup(agent._tmp.cleanup)  # type: ignore[attr-defined]
+        result = agent.handle(
+            grafana_alert("homelab_container_oom", status="resolved", alertname="x", service="homebox"),
+            background=False,
+        )
+        self.assertEqual(result["alerts"][0]["status"], "no_resolve_notice")
+        self.assertEqual(phone.calls, [])
+
+    def test_unanswered_episode_is_investigated_again_after_the_repage_window(self) -> None:
+        clock = [datetime(2026, 12, 11, 1, 22, tzinfo=UTC)]
+        phone = RecordingPhone()
+        agent, _state = investigator(
+            phone,
+            inspect_container=lambda _name: running("2026-12-11T01:12:30Z", restarts=1),
+            now_func=lambda: clock[0],
+            ask_worker=lambda _evidence: None,
+            ask_model=lambda _evidence: None,
+        )
+        self.addCleanup(agent._tmp.cleanup)  # type: ignore[attr-defined]
+
+        first = agent.handle(self.RESTART, background=False)
+        clock[0] += timedelta(hours=1)
+        inside = agent.handle(self.RESTART, background=False)
+        clock[0] += timedelta(hours=3)
+        later = agent.handle(self.RESTART, background=False)
+
+        self.assertEqual(
+            [first["alerts"][0]["status"], inside["alerts"][0]["status"], later["alerts"][0]["status"]],
+            ["notified", "duplicate", "notified"],
+        )
+        self.assertEqual(len(phone.calls), 2)
+        self.assertEqual(phone.calls[0]["tag"], phone.calls[1]["tag"])
+
+    def test_docker_client_is_built_with_a_ten_second_timeout(self) -> None:
+        with patch("homelab_sre_agent.docker_logs.docker.from_env") as from_env:
+            DockerLogCollector()
+        from_env.assert_called_once_with(timeout=10)
 
     DISK = grafana_alert("homelab_root_disk_full", alertname="Mac mini root disk high")
 
