@@ -334,24 +334,26 @@ class AvailabilityInvestigator:
         return timedelta(0) <= age <= DEPLOY_RESTART_QUIET
 
     def _record_quietly(self, alert: AvailabilityAlert, message: str) -> bool:
-        """Claim the firing and resolved tags without a push, so the raw fallback is deduped too.
+        """Claim the firing tag without a push. One planned restart is one ledger row.
 
-        A failed write does not fall through to the phone. A planned restart stays silent.
+        The ledger dedupes a repeated firing tag, which is what the raw fallback
+        would send. Writing the resolved tag as well inserts a second row with
+        the same message. resolve_notified_at is the existing gate that drops
+        the resolve webhook, so that tag is not recorded again.
+        A failed write does not fall through to the phone.
         """
-        firing = self._record_tag(alert.title, message, alert.tag("firing"))
-        resolved = self._record_tag(alert.title, message, alert.tag("resolved"))
+        recorded = self._record_tag(alert.title, message, alert.tag("firing"))
+        if not recorded:
+            return False
         now = self.now_func().isoformat(timespec="seconds")
-        fields: dict[str, object] = {}
-        if firing:
-            fields["firing_notified_at"] = now
-        if resolved:
-            fields["resolve_notified_at"] = now
-            fields["resolve_pending"] = 0
-        if fields:
-            self.state.update_availability_episode(alert.episode_key, **fields)
-        if firing and resolved:
-            LOGGER.info("Deploy restart of %s recorded without a phone push", alert.service)
-        return firing and resolved
+        self.state.update_availability_episode(
+            alert.episode_key,
+            firing_notified_at=now,
+            resolve_notified_at=now,
+            resolve_pending=0,
+        )
+        LOGGER.info("Deploy restart of %s recorded without a phone push", alert.service)
+        return True
 
     def _record_resolved(self, alert: AvailabilityAlert, row: Any) -> bool:
         cause = str(row["cause"] or "").strip() or scrub(alert.summary, limit=200)
