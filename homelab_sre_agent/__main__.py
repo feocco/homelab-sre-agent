@@ -12,6 +12,7 @@ from .availability import (
     AvailabilityInvestigator,
     ask_model_cause,
     ask_worker_cause,
+    claim_ledger,
     prometheus_value,
 )
 from .config import Config
@@ -130,22 +131,26 @@ def availability_investigator(
         token = config.functions_token
         if not base or not token:
             return False
-        body = json.dumps(
-            {"title": title, "message": message, "tag": tag, "group": "homelab-availability", "record_only": True}
-        ).encode("utf-8")
-        request = Request(
-            f"{base}/v1/notify/joe",
-            data=body,
-            method="POST",
-            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-        )
-        try:
-            with urlopen(request, timeout=config.http_timeout_seconds) as response:
-                payload = json.loads(response.read().decode("utf-8"))
-        except Exception:
-            logging.getLogger("homelab-sre-agent.availability").exception("Ledger-only record failed")
-            return False
-        return isinstance(payload, dict) and payload.get("status") in {"recorded", "deduped"}
+
+        def once() -> bool:
+            body = json.dumps(
+                {"title": title, "message": message, "tag": tag, "group": "homelab-availability", "record_only": True}
+            ).encode("utf-8")
+            request = Request(
+                f"{base}/v1/notify/joe",
+                data=body,
+                method="POST",
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            )
+            try:
+                with urlopen(request, timeout=config.http_timeout_seconds) as response:
+                    payload = json.loads(response.read().decode("utf-8"))
+            except Exception:
+                logging.getLogger("homelab-sre-agent.availability").exception("Ledger-only record failed")
+                return False
+            return isinstance(payload, dict) and payload.get("status") in {"recorded", "deduped"}
+
+        return claim_ledger(once)
 
     return AvailabilityInvestigator(
         state=state,
