@@ -508,6 +508,11 @@ def _query(query_prometheus: PromQuery | None, expr: str, service: str) -> str |
         return None
     if value is None:
         return None
+    number = _number(value)
+    if number is not None:
+        # Prometheus returns about 17 digits. scrub() would cut them to
+        # "69.2703371542...", which no longer parses as a number.
+        return f"{number:.1f}".rstrip("0").rstrip(".")
     return scrub(str(value), limit=16) or None
 
 

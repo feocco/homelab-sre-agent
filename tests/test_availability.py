@@ -478,6 +478,25 @@ class RestartAndDiskTests(TestCase):
         self.assertIn("351 GB is outside Docker", message)
         self.assertIn("alerting/grafana/homelab_root_disk_full/view", message)
 
+    def test_disk_alert_reads_prometheus_values_at_their_real_length(self) -> None:
+        # Values copied from the live Prometheus: about 17 digits each.
+        phone = run_one(
+            self.DISK,
+            query_prometheus=prom(
+                {"offset 1d": "68.4149232802415", "/ 1e9": "169.786580992", "100 * (1 -": "69.27097718767104"}
+            ),
+            read_disk=lambda: {
+                "images_gb": 33.5,
+                "images_unused_gb": 18.4,
+                "volumes_gb": 1.6,
+                "build_cache_gb": 5.7,
+                "total_gb": 40.8,
+            },
+        )
+        message = phone.calls[0]["message"]
+        self.assertIn("The root disk is 69% full (68% a day ago), 170 GB used.", message)
+        self.assertNotIn("investigation unavailable", message)
+
     def test_disk_alert_without_docker_still_reports_the_percentage(self) -> None:
         phone = run_one(self.DISK, query_prometheus=prom({"offset 1d": "", "100 * (1 -": "88.0"}), read_disk=Boom())
         self.assertIn("The root disk is 88% full. Docker usage could not be read.", phone.calls[0]["message"])
