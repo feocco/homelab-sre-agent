@@ -569,14 +569,13 @@ class RestartAndDiskTests(TestCase):
         agent._tmp.cleanup()  # type: ignore[attr-defined]
         return phone, ledger
 
-    def test_a_healthy_recreate_during_a_recent_deploy_is_recorded_and_not_phoned(self) -> None:
+    def test_a_healthy_recreate_during_a_recent_deploy_is_one_ledger_row(self) -> None:
         phone, ledger = self.quiet_run(also_resolve=True)
         self.assertEqual(phone.calls, [])
-        self.assertEqual(len(ledger.calls), 2)
+        self.assertEqual(len(ledger.calls), 1)
         self.assertEqual(ledger.calls[0]["title"], "Homelab: homebox restarted")
         self.assertTrue(ledger.calls[0]["tag"].endswith("-firing"))
-        self.assertTrue(ledger.calls[1]["tag"].endswith("-resolved"))
-        self.assertNotIn("is back.", ledger.calls[1]["message"])
+        self.assertNotIn("is back.", ledger.calls[0]["message"])
         self.assertIn("recreated", ledger.calls[0]["message"])
 
     def test_a_crash_loop_during_a_deploy_still_pages(self) -> None:
@@ -598,14 +597,14 @@ class RestartAndDiskTests(TestCase):
     def test_a_probe_sample_during_a_deploy_recreate_is_recorded_and_not_phoned(self) -> None:
         phone, ledger = self.quiet_run(probe="0")
         self.assertEqual(phone.calls, [])
-        self.assertEqual(len(ledger.calls), 2)
-        self.assertTrue(ledger.calls[1]["tag"].endswith("-resolved"))
+        self.assertEqual(len(ledger.calls), 1)
+        self.assertTrue(ledger.calls[0]["tag"].endswith("-firing"))
 
     def test_a_container_still_starting_during_a_deploy_is_recorded_and_not_phoned(self) -> None:
         container = {**running("2026-12-11T01:20:30Z"), "health": "starting"}
         phone, ledger = self.quiet_run(container=container)
         self.assertEqual(phone.calls, [])
-        self.assertEqual(len(ledger.calls), 2)
+        self.assertEqual(len(ledger.calls), 1)
 
     def test_a_recreate_long_after_the_deploy_started_still_pages(self) -> None:
         phone, ledger = self.quiet_run(now="2026-12-11T01:40:00+00:00")
