@@ -1,9 +1,10 @@
-"""Read-only investigation for Grafana service-availability alerts.
+"""Read-only investigation for Grafana alerts that carry investigate=availability.
 
 Grafana posts the alert here first. This module reads container state, probe
-history, and recent commits, asks the incident worker (then a configured model)
-for one cause sentence, and phones Joe once. It never restarts a container or
-starts a deploy. The phone tag matches homelab-functions so the delayed raw
+history, disk usage, and recent commits, asks the incident worker (then a
+configured model) for one cause sentence, falls back to a cause derived from the
+evidence, and phones Joe once. It never restarts a container, deletes anything,
+or starts a deploy. The phone tag matches homelab-functions so the delayed raw
 alert is dropped when this notification lands first.
 """
 
@@ -16,7 +17,7 @@ import re
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
@@ -46,6 +47,17 @@ LogReader = Callable[[str], str]
 PromQuery = Callable[[str], str | None]
 CommitReader = Callable[[str, str | None], list[dict[str, str]]]
 DeployReader = Callable[[], list[dict[str, str]]]
+DiskReader = Callable[[], dict[str, Any]]
+
+KIND_BY_RULE = {
+    "homelab_http_probe_down": "down",
+    "homelab_target_down": "down",
+    "homelab_container_oom": "oom",
+    "homelab_container_restart": "restart",
+    "homelab_root_disk_full": "disk",
+}
+ROOT_DISK_FILTER = '{mountpoint=~"/|/System/Volumes/Data"}'
+DEPLOY_WINDOW = timedelta(minutes=45)
 
 
 @dataclass(frozen=True)
@@ -64,6 +76,28 @@ class AvailabilityAlert:
     description: str
     rule_uid: str | None
     labels: dict[str, str]
+
+    @property
+    def kind(self) -> str:
+        return KIND_BY_RULE.get(self.rule_uid or "", "down")
+
+    @property
+    def alert_name(self) -> str:
+        return scrub(self.labels.get("alertname", ""), limit=60) or "alert"
+
+    @property
+    def title(self) -> str:
+        if self.kind == "disk":
+            return f"Homelab: {self.alert_name}"
+        verb = {"down": "down", "restart": "restarted", "oom": "OOM-killed"}[self.kind]
+        return f"Homelab: {self.service} {verb}"
+
+    @property
+    def headline(self) -> str:
+        if self.kind == "disk":
+            return f"{self.alert_name}."
+        verb = {"down": "is down", "restart": "restarted", "oom": "was OOM-killed"}[self.kind]
+        return f"{self.service} {verb}."
 
     @property
     def episode_key(self) -> str:
@@ -145,6 +179,7 @@ class AvailabilityInvestigator:
         query_prometheus: PromQuery | None = None,
         read_commits: CommitReader | None = None,
         read_deploys: DeployReader | None = None,
+        read_disk: DiskReader | None = None,
         ask_worker: CauseSource | None = None,
         ask_model: CauseSource | None = None,
         phone: Phone,
@@ -158,6 +193,7 @@ class AvailabilityInvestigator:
         self.query_prometheus = query_prometheus
         self.read_commits = read_commits
         self.read_deploys = read_deploys
+        self.read_disk = read_disk
         self.ask_worker = ask_worker
         self.ask_model = ask_model
         self.phone = phone
@@ -191,6 +227,8 @@ class AvailabilityInvestigator:
         return {"service": alert.service, "status": "notified", "tag": alert.tag("firing")}
 
     def _handle_resolved(self, alert: AvailabilityAlert, *, background: bool) -> dict[str, Any]:
+        if alert.kind in {"restart", "oom"}:
+            return {"service": alert.service, "status": "no_resolve_notice", "tag": alert.tag("resolved")}
         self.state.claim_availability_episode(alert.episode_key, alert.service, self.now_func())
         row = self.state.get_availability_episode(alert.episode_key)
         if row is not None and row["resolve_notified_at"]:
@@ -213,6 +251,7 @@ class AvailabilityInvestigator:
                 query_prometheus=self.query_prometheus,
                 read_commits=self.read_commits,
                 read_deploys=self.read_deploys,
+                read_disk=self.read_disk,
             )
             cause = self._cause(evidence)
             self.state.update_availability_episode(
@@ -222,7 +261,7 @@ class AvailabilityInvestigator:
             )
             message = unavailable_message(alert) if cause is None else firing_message(alert, cause, evidence)
             sent = self.phone(
-                title=f"Homelab: {alert.service} down",
+                title=alert.title,
                 message=message,
                 tag=alert.tag("firing"),
             )
@@ -255,11 +294,11 @@ class AvailabilityInvestigator:
         return cause_from_evidence(evidence)
 
     def _send_resolve(self, alert: AvailabilityAlert) -> None:
-        sent = self.phone(
-            title=f"Homelab: {alert.service} is back",
-            message=f"{alert.service} is back.",
-            tag=alert.tag("resolved"),
-        )
+        if alert.kind == "disk":
+            title, message = f"Homelab: {alert.alert_name} cleared", f"{alert.alert_name} cleared."
+        else:
+            title, message = f"Homelab: {alert.service} is back", f"{alert.service} is back."
+        sent = self.phone(title=title, message=message, tag=alert.tag("resolved"))
         if sent:
             self.state.update_availability_episode(
                 alert.episode_key,
@@ -269,7 +308,7 @@ class AvailabilityInvestigator:
 
     def _send_unavailable(self, alert: AvailabilityAlert) -> None:
         sent = self.phone(
-            title=f"Homelab: {alert.service} down",
+            title=alert.title,
             message=unavailable_message(alert),
             tag=alert.tag("firing"),
         )
@@ -300,7 +339,10 @@ def collect_evidence(
     query_prometheus: PromQuery | None,
     read_commits: CommitReader | None,
     read_deploys: DeployReader | None,
+    read_disk: DiskReader | None = None,
 ) -> dict[str, Any]:
+    if alert.kind == "disk":
+        return collect_disk_evidence(alert, query_prometheus=query_prometheus, read_disk=read_disk)
     meta = _metadata(catalog, alert.service)
     containers = meta[0] if meta else (alert.service,)
     source_repo = meta[1] if meta else None
@@ -322,9 +364,13 @@ def collect_evidence(
     )
     app_commit = _first_commit(read_commits, source_repo, None)
     config_commit = _first_commit(read_commits, "feocco/homelab-config", deploy_path)
-    deploy = _latest_deploy(read_deploys)
+    deploys = _recent_deploys(read_deploys)
+    deploy = deploys[0] if deploys else None
     return {
+        "kind": alert.kind,
         "service": alert.service,
+        "alert_started_at": alert.starts_at,
+        "restart_deploy": _deploy_before_start(container, deploys),
         "summary": scrub(alert.summary, limit=200),
         "container": container,
         "probe_success": probe_success,
@@ -338,8 +384,12 @@ def collect_evidence(
 
 def cause_from_evidence(evidence: dict[str, Any]) -> Cause | None:
     service = str(evidence.get("service") or "service")
+    if evidence.get("kind") == "disk":
+        return disk_cause(evidence)
     container = evidence.get("container") if isinstance(evidence.get("container"), dict) else None
     status_code = evidence.get("probe_http_status")
+    if container and evidence.get("kind") in {"restart", "oom"} and container.get("status") == "running":
+        return restart_cause(service, evidence, container)
     if container:
         status = str(container.get("status") or "")
         exit_code = container.get("exit_code")
@@ -366,7 +416,7 @@ def cause_from_evidence(evidence: dict[str, Any]) -> Cause | None:
 
 def firing_message(alert: AvailabilityAlert, cause: Cause, evidence: dict[str, Any]) -> str:
     label = "Cause" if cause.kind == "concrete" else "Suspected cause"
-    lines = [f"{alert.service} is down.", f"{label}: {scrub(cause.text, limit=240)}"]
+    lines = [alert.headline, f"{label}: {scrub(cause.text, limit=240)}"]
     evidence_lines = _evidence_lines(evidence)
     if evidence_lines:
         lines.append("Evidence: " + "; ".join(evidence_lines))
@@ -407,7 +457,7 @@ def _links(alert: AvailabilityAlert, evidence: dict[str, Any]) -> list[str]:
     if alert.rule_uid:
         links.append(GRAFANA_LINK.format(uid=alert.rule_uid))
     links.append(INCIDENTS_LINK)
-    deploy = evidence.get("deploy_run")
+    deploy = evidence.get("restart_deploy") or evidence.get("deploy_run")
     if isinstance(deploy, dict) and isinstance(deploy.get("url"), str) and GITHUB_LINK_RE.match(deploy["url"]):
         links.append(deploy["url"])
     return links
@@ -473,23 +523,48 @@ def _first_commit(read_commits: CommitReader | None, repo: str | None, path: str
     }
 
 
-def _latest_deploy(read_deploys: DeployReader | None) -> dict[str, str] | None:
+def _recent_deploys(read_deploys: DeployReader | None) -> list[dict[str, str]]:
     if read_deploys is None:
-        return None
+        return []
     try:
         runs = read_deploys()
     except Exception:
+        return []
+    found = []
+    for run in runs or []:
+        url = str(run.get("url") or "")
+        found.append(
+            {
+                "conclusion": scrub(str(run.get("conclusion") or "unknown"), limit=20),
+                "date": str(run.get("date") or "")[:10],
+                "at": str(run.get("date") or ""),
+                "url": url if GITHUB_LINK_RE.match(url) else "",
+                "sha": re.sub(r"[^0-9a-f]", "", str(run.get("sha") or "").lower())[:7],
+            }
+        )
+    return found
+
+
+def _deploy_before_start(container: dict[str, Any] | None, deploys: list[dict[str, str]]) -> dict[str, Any] | None:
+    """The deploy run that began within 45 minutes before the container's latest start."""
+    started = _parse_time(container.get("started_at")) if container else None
+    if started is None:
         return None
-    if not runs:
+    for run in deploys:
+        created = _parse_time(run.get("at"))
+        if created is not None and created <= started <= created + DEPLOY_WINDOW:
+            return {**run, "minutes_before_start": round((started - created).total_seconds() / 60)}
+    return None
+
+
+def _parse_time(value: object) -> datetime | None:
+    if not isinstance(value, str) or len(value) < 19:
         return None
-    run = runs[0]
-    url = str(run.get("url") or "")
-    return {
-        "conclusion": scrub(str(run.get("conclusion") or "unknown"), limit=20),
-        "date": str(run.get("date") or "")[:10],
-        "url": url if GITHUB_LINK_RE.match(url) else "",
-        "sha": re.sub(r"[^0-9a-f]", "", str(run.get("sha") or "").lower())[:7],
-    }
+    try:
+        parsed = datetime.fromisoformat(value[:19] + "+00:00")
+    except ValueError:
+        return None
+    return parsed
 
 
 def _last_line(text: str) -> str:
@@ -498,6 +573,108 @@ def _last_line(text: str) -> str:
         if cleaned:
             return cleaned
     return ""
+
+
+def restart_cause(service: str, evidence: dict[str, Any], container: dict[str, Any]) -> Cause | None:
+    """Why a container that is running again was restarted. Docker restarts are counted, a deploy recreate is not."""
+    started = _parse_time(container.get("started_at"))
+    alerted = _parse_time(evidence.get("alert_started_at"))
+    restarts = container.get("restart_count")
+    when = ""
+    if started is not None and alerted is not None:
+        minutes = max(0, round((alerted - started).total_seconds() / 60))
+        when = f" {minutes} min before this alert" if minutes else " just before this alert"
+    if isinstance(restarts, int) and restarts > 0:
+        return Cause(
+            "concrete",
+            f"{service} crashed and Docker restarted it {restarts} times; the latest start was{when or ' recent'}.",
+        )
+    deploy = evidence.get("restart_deploy")
+    if isinstance(deploy, dict):
+        minutes = deploy.get("minutes_before_start")
+        return Cause(
+            "concrete",
+            f"{service} was recreated {minutes} min after a deploy run started ({deploy.get('conclusion')}), so this restart came from that deploy.",
+        )
+    if started is None:
+        return None
+    return Cause(
+        "suspected",
+        f"{service} was recreated{when}, with no crash restarts and no deploy run near it, so a manual recreate or a Docker or host restart is likely.",
+    )
+
+
+def collect_disk_evidence(
+    alert: AvailabilityAlert,
+    *,
+    query_prometheus: PromQuery | None,
+    read_disk: DiskReader | None,
+) -> dict[str, Any]:
+    free = f"node_filesystem_avail_bytes{ROOT_DISK_FILTER}"
+    size = f"node_filesystem_size_bytes{ROOT_DISK_FILTER}"
+    pct = f"max(100 * (1 - {free} / {size}))"
+    disk: dict[str, Any] = {
+        "used_pct": _query(query_prometheus, pct, alert.service),
+        "used_pct_1d_ago": _query(
+            query_prometheus, f"max(100 * (1 - ({free} offset 1d) / ({size} offset 1d)))", alert.service
+        ),
+        "used_gb": _query(query_prometheus, f"max(({size} - {free}) / 1e9)", alert.service),
+    }
+    docker: dict[str, Any] | None = None
+    if read_disk is not None:
+        try:
+            docker = read_disk()
+        except Exception:
+            docker = None
+    return {
+        "kind": "disk",
+        "service": alert.service,
+        "alert_started_at": alert.starts_at,
+        "summary": scrub(alert.summary, limit=200),
+        "disk": disk,
+        "docker_disk": docker,
+    }
+
+
+def _mapping(value: object) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _number(value: object) -> float | None:
+    try:
+        number = float(str(value))
+    except ValueError:
+        return None
+    return number if number == number else None
+
+
+def disk_cause(evidence: dict[str, Any]) -> Cause | None:
+    disk = _mapping(evidence.get("disk"))
+    used_pct = _number(disk.get("used_pct"))
+    if used_pct is None:
+        return None
+    parts = [f"The root disk is {used_pct:.0f}% full"]
+    yesterday = _number(disk.get("used_pct_1d_ago"))
+    if yesterday is not None:
+        parts[0] += f" ({yesterday:.0f}% a day ago)"
+    used_gb = _number(disk.get("used_gb"))
+    if used_gb is not None:
+        parts[0] += f", {used_gb:.0f} GB used"
+    docker = _mapping(evidence.get("docker_disk"))
+    if not docker:
+        return Cause("suspected", parts[0] + ". Docker usage could not be read.")
+    total = _number(docker.get("total_gb")) or 0.0
+    detail = (
+        f"Docker holds {total:.0f} GB: images {_number(docker.get('images_gb')) or 0:.0f} "
+        f"({_number(docker.get('images_unused_gb')) or 0:.0f} unused), "
+        f"volumes {_number(docker.get('volumes_gb')) or 0:.0f}, "
+        f"build cache {_number(docker.get('build_cache_gb')) or 0:.0f}"
+    )
+    parts.append(detail)
+    if used_gb is not None and used_gb > 0:
+        parts.append(f"{max(used_gb - total, 0):.0f} GB is outside Docker")
+    explained = used_gb is not None and used_gb > 0 and total >= 0.5 * used_gb
+    return Cause("concrete" if explained else "suspected", ". ".join(parts) + ".")
 
 
 def ask_worker_cause(

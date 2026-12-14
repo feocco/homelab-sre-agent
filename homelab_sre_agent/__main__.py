@@ -129,6 +129,7 @@ def availability_investigator(
         query_prometheus=query,
         read_commits=read_commits,
         read_deploys=read_deploys,
+        read_disk=logs.disk_usage,
         ask_worker=lambda evidence: ask_worker_cause(
             evidence,
             base_url=config.incident_worker_url,
