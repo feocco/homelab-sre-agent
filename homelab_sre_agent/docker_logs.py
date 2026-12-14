@@ -72,6 +72,25 @@ class DockerLogCollector:
             "finished_at": _short(state.get("FinishedAt")),
         }
 
+    def disk_usage(self) -> dict[str, Any]:
+        """Summarize Docker's disk use in GB. This reads /system/df and never prunes."""
+        raw = self.docker_client.df()
+        df = raw if isinstance(raw, dict) else {}
+        images = [item for item in df.get("Images") or [] if isinstance(item, dict)]
+        volumes = [item for item in df.get("Volumes") or [] if isinstance(item, dict)]
+        cache = [item for item in df.get("BuildCache") or [] if isinstance(item, dict)]
+        images_bytes = sum(_size(item.get("Size")) for item in images)
+        unused_bytes = sum(_size(item.get("Size")) for item in images if not item.get("Containers"))
+        volume_bytes = sum(_size((item.get("UsageData") or {}).get("Size")) for item in volumes)
+        cache_bytes = sum(_size(item.get("Size")) for item in cache)
+        return {
+            "images_gb": _gb(images_bytes),
+            "images_unused_gb": _gb(unused_bytes),
+            "volumes_gb": _gb(volume_bytes),
+            "build_cache_gb": _gb(cache_bytes),
+            "total_gb": _gb(images_bytes + volume_bytes + cache_bytes),
+        }
+
     def _get_container(self, *, container_id: str | None, container_name: str | None) -> Any:
         errors: list[str] = []
         for candidate in (container_id, container_name):
@@ -82,6 +101,14 @@ class DockerLogCollector:
             except Exception as exc:
                 errors.append(str(exc))
         raise RuntimeError("; ".join(errors) or "container id/name missing")
+
+
+def _size(value: Any) -> int:
+    return value if isinstance(value, int) and value > 0 else 0
+
+
+def _gb(value: int) -> float:
+    return round(value / 1e9, 1)
 
 
 def _short(value: Any) -> str | None:

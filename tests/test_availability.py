@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import threading
 import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import TestCase
+from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -241,7 +243,8 @@ class AvailabilityTests(TestCase):
                 opener=lambda *_args, **_kwargs: (_ for _ in ()).throw(URLError("down")),
             )
         )
-        self.assertIsNone(ask_model_cause({"service": "plant-monitor"}, timeout=1, opener=opener))
+        with patch.dict(os.environ, {"AVAILABILITY_LLM_API_KEY": "", "XAI_API_KEY": ""}):
+            self.assertIsNone(ask_model_cause({"service": "plant-monitor"}, timeout=1, opener=opener))
 
     def test_route_accepts_the_functions_token_and_rejects_a_wrong_one(self) -> None:
         phone = RecordingPhone()
@@ -285,6 +288,187 @@ class AvailabilityTests(TestCase):
             time.sleep(0.05)
         self.assertEqual(phone.calls[0]["tag"], FIRING_TAG)
         time.sleep(0.1)
+
+
+def grafana_alert(
+    rule_uid: str, *, status: str = "firing", alertname: str, service: str | None = None, starts: str = STARTS
+) -> dict:
+    labels = {"alertname": alertname, "investigate": "availability", "rule_uid": rule_uid}
+    if service:
+        labels["name"] = service
+    return {
+        "status": status,
+        "alerts": [
+            {
+                "fingerprint": FINGERPRINT,
+                "startsAt": starts,
+                "labels": labels,
+                "annotations": {"summary": f"{alertname} summary", "description": "Check things."},
+            }
+        ],
+    }
+
+
+def running(started_at: str, restarts: int = 0) -> dict:
+    return {
+        "name": "homebox",
+        "status": "running",
+        "exit_code": 0,
+        "oom_killed": False,
+        "restart_count": restarts,
+        "started_at": started_at,
+        "finished_at": None,
+    }
+
+
+def prom(values: dict[str, str]):
+    def query(expr: str) -> str | None:
+        for needle, value in values.items():
+            if needle in expr:
+                return value
+        return None
+
+    return query
+
+
+def run_one(payload: dict, **sources) -> RecordingPhone:
+    phone = RecordingPhone()
+    sources.setdefault("ask_worker", lambda _evidence: None)
+    sources.setdefault("ask_model", lambda _evidence: None)
+    agent, _state = investigator(phone, **sources)
+    agent.handle(payload, background=False)
+    agent._tmp.cleanup()  # type: ignore[attr-defined]
+    return phone
+
+
+class RestartAndDiskTests(TestCase):
+    RESTART = grafana_alert("homelab_container_restart", alertname="Important container restarted", service="homebox")
+
+    def test_a_restart_after_a_deploy_names_the_deploy(self) -> None:
+        phone = run_one(
+            self.RESTART,
+            inspect_container=lambda _name: running("2026-12-11T01:12:30Z"),
+            read_deploys=lambda: [
+                {
+                    "conclusion": "success",
+                    "date": "2026-12-11T01:05:00Z",
+                    "url": "https://github.com/feocco/homelab-config/actions/runs/1",
+                    "sha": "abc1234",
+                }
+            ],
+        )
+        self.assertEqual(len(phone.calls), 1)
+        self.assertEqual(phone.calls[0]["title"], "Homelab: homebox restarted")
+        message = phone.calls[0]["message"]
+        self.assertIn("homebox restarted.", message)
+        self.assertIn("Cause: homebox was recreated 8 min after a deploy run started (success)", message)
+        self.assertIn("https://github.com/feocco/homelab-config/actions/runs/1", message)
+        self.assertNotIn("investigation unavailable", message)
+
+    def test_a_crash_loop_is_concrete_without_a_deploy(self) -> None:
+        phone = run_one(self.RESTART, inspect_container=lambda _name: running("2026-12-11T01:20:00Z", restarts=4))
+        self.assertIn("Cause: homebox crashed and Docker restarted it 4 times", phone.calls[0]["message"])
+
+    def test_a_restart_with_no_deploy_and_no_crash_is_suspected(self) -> None:
+        phone = run_one(
+            self.RESTART,
+            inspect_container=lambda _name: running("2026-12-10T12:00:00Z"),
+            read_deploys=lambda: [{"conclusion": "success", "date": "2026-12-09T01:05:00Z", "url": "", "sha": ""}],
+        )
+        self.assertIn("Suspected cause: homebox was recreated", phone.calls[0]["message"])
+        self.assertIn("no deploy run near it", phone.calls[0]["message"])
+
+    def test_a_restart_with_unreadable_docker_falls_back_to_the_raw_alert_text(self) -> None:
+        phone = run_one(self.RESTART, inspect_container=Boom())
+        self.assertIn("investigation unavailable", phone.calls[0]["message"])
+        self.assertEqual(phone.calls[0]["title"], "Homelab: homebox restarted")
+
+    def test_restart_resolution_sends_nothing(self) -> None:
+        phone = RecordingPhone()
+        agent, _state = investigator(phone)
+        self.addCleanup(agent._tmp.cleanup)  # type: ignore[attr-defined]
+        resolved = grafana_alert("homelab_container_restart", status="resolved", alertname="x", service="homebox")
+        result = agent.handle(resolved, background=False)
+        self.assertEqual(result["alerts"][0]["status"], "no_resolve_notice")
+        self.assertEqual(phone.calls, [])
+
+    DISK = grafana_alert("homelab_root_disk_full", alertname="Mac mini root disk high")
+
+    def test_disk_alert_reports_usage_and_what_docker_holds(self) -> None:
+        containers: list[str] = []
+        phone = run_one(
+            self.DISK,
+            inspect_container=lambda name: containers.append(name) or {"name": name, "status": "absent"},
+            query_prometheus=prom({"offset 1d": "85.2", "/ 1e9": "412.3", "100 * (1 -": "87.4"}),
+            read_disk=lambda: {
+                "images_gb": 38.0,
+                "images_unused_gb": 21.0,
+                "volumes_gb": 14.0,
+                "build_cache_gb": 9.0,
+                "total_gb": 61.0,
+            },
+        )
+        self.assertEqual(containers, [])
+        self.assertEqual(phone.calls[0]["title"], "Homelab: Mac mini root disk high")
+        message = phone.calls[0]["message"]
+        self.assertIn("Mac mini root disk high.", message)
+        self.assertIn("Suspected cause: The root disk is 87% full (85% a day ago), 412 GB used.", message)
+        self.assertIn("Docker holds 61 GB: images 38 (21 unused), volumes 14, build cache 9", message)
+        self.assertIn("351 GB is outside Docker", message)
+        self.assertIn("alerting/grafana/homelab_root_disk_full/view", message)
+
+    def test_disk_alert_without_docker_still_reports_the_percentage(self) -> None:
+        phone = run_one(self.DISK, query_prometheus=prom({"offset 1d": "", "100 * (1 -": "88.0"}), read_disk=Boom())
+        self.assertIn("The root disk is 88% full. Docker usage could not be read.", phone.calls[0]["message"])
+
+    def test_disk_alert_with_no_readings_falls_back(self) -> None:
+        phone = run_one(self.DISK, query_prometheus=Boom(), read_disk=Boom())
+        self.assertIn("investigation unavailable", phone.calls[0]["message"])
+
+    def test_disk_resolution_says_cleared(self) -> None:
+        phone = RecordingPhone()
+        agent, _state = investigator(
+            phone, query_prometheus=prom({"100 * (1 -": "88.0"}), ask_worker=lambda _e: None, ask_model=lambda _e: None
+        )
+        self.addCleanup(agent._tmp.cleanup)  # type: ignore[attr-defined]
+        agent.handle(self.DISK, background=False)
+        agent.handle(
+            grafana_alert("homelab_root_disk_full", status="resolved", alertname="Mac mini root disk high"),
+            background=False,
+        )
+        self.assertEqual(phone.calls[1]["title"], "Homelab: Mac mini root disk high cleared")
+
+    def test_a_repeat_of_the_same_disk_episode_phones_once(self) -> None:
+        phone = RecordingPhone()
+        agent, _state = investigator(
+            phone, query_prometheus=prom({"100 * (1 -": "88.0"}), ask_worker=lambda _e: None, ask_model=lambda _e: None
+        )
+        self.addCleanup(agent._tmp.cleanup)  # type: ignore[attr-defined]
+        agent.handle(self.DISK, background=False)
+        again = agent.handle(self.DISK, background=False)
+        self.assertEqual(again["alerts"][0]["status"], "duplicate")
+        self.assertEqual(len(phone.calls), 1)
+
+    def test_docker_disk_usage_sums_images_volumes_and_cache_without_pruning(self) -> None:
+        class FakeDocker:
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+
+            def df(self) -> dict:
+                self.calls.append("df")
+                return {
+                    "Images": [{"Size": 30_000_000_000, "Containers": 1}, {"Size": 8_000_000_000, "Containers": 0}],
+                    "Volumes": [{"UsageData": {"Size": 14_000_000_000}}, {"UsageData": {"Size": -1}}],
+                    "BuildCache": [{"Size": 9_000_000_000}],
+                }
+
+        docker = FakeDocker()
+        usage = DockerLogCollector(docker).disk_usage()
+        self.assertEqual(
+            usage,
+            {"images_gb": 38.0, "images_unused_gb": 8.0, "volumes_gb": 14.0, "build_cache_gb": 9.0, "total_gb": 61.0},
+        )
+        self.assertEqual(docker.calls, ["df"])
 
 
 def make_service():
