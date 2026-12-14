@@ -15,14 +15,17 @@ from urllib.request import Request, urlopen
 
 from homelab_sre_agent.availability import (
     AvailabilityInvestigator,
+    _episode_quiet,
+    _evidence_json,
     ask_model_cause,
     ask_worker_cause,
     availability_tag,
+    claim_ledger,
 )
 from homelab_sre_agent.config import Config
 from homelab_sre_agent.docker_logs import DockerLogCollector
 from homelab_sre_agent.github import GitHubClient
-from homelab_sre_agent.metadata import load_catalog
+from homelab_sre_agent.metadata import ServiceCatalog, ServiceMetadata, load_catalog
 from homelab_sre_agent.server import SREServer
 from homelab_sre_agent.service import SREService
 from homelab_sre_agent.state import StateStore
@@ -210,7 +213,11 @@ class AvailabilityTests(TestCase):
         again = agent.handle(grafana_payload(status="resolved"), background=False)
 
         self.assertEqual([call["tag"] for call in phone.calls], [FIRING_TAG, FIRING_TAG.replace("firing", "resolved")])
-        self.assertIn("is back.", phone.calls[1]["message"])
+        message = phone.calls[1]["message"]
+        self.assertIn("is back. Reason:", message)
+        self.assertIn("not on this host", message)
+        self.assertIn("It was down", message)
+        self.assertNotEqual(message.strip(), "plant-monitor is back.")
         self.assertEqual(again["alerts"][0]["status"], "duplicate")
 
     def test_background_accept_still_phones_once(self) -> None:
@@ -425,8 +432,30 @@ class RestartAndDiskTests(TestCase):
         self.addCleanup(agent._tmp.cleanup)  # type: ignore[attr-defined]
         resolved = grafana_alert("homelab_container_restart", status="resolved", alertname="x", service="homebox")
         result = agent.handle(resolved, background=False)
-        self.assertEqual(result["alerts"][0]["status"], "no_resolve_notice")
+        self.assertEqual(result["alerts"][0]["status"], "resolve_pending")
         self.assertEqual(phone.calls, [])
+
+    def test_an_unplanned_restart_resolve_names_the_cause(self) -> None:
+        phone = RecordingPhone()
+        agent, _state = investigator(
+            phone,
+            inspect_container=lambda _name: running("2026-12-11T01:20:00Z", restarts=4),
+            read_deploys=lambda: [],
+            ask_worker=lambda _evidence: None,
+            ask_model=lambda _evidence: None,
+            now_func=lambda: datetime(2026, 12, 11, 1, 28, tzinfo=UTC),
+        )
+        self.addCleanup(agent._tmp.cleanup)  # type: ignore[attr-defined]
+        agent.handle(self.RESTART, background=False)
+        agent.handle(
+            grafana_alert("homelab_container_restart", status="resolved", alertname="x", service="homebox"),
+            background=False,
+        )
+        self.assertEqual(len(phone.calls), 2)
+        message = phone.calls[1]["message"]
+        self.assertIn("Reason:", message)
+        self.assertIn("crashed", message)
+        self.assertNotEqual(message.strip(), "homebox is back.")
 
     OOM = grafana_alert("homelab_container_oom", alertname="Container OOM killed", service="homebox")
 
@@ -455,7 +484,7 @@ class RestartAndDiskTests(TestCase):
             grafana_alert("homelab_container_oom", status="resolved", alertname="x", service="homebox"),
             background=False,
         )
-        self.assertEqual(result["alerts"][0]["status"], "no_resolve_notice")
+        self.assertEqual(result["alerts"][0]["status"], "resolve_pending")
         self.assertEqual(phone.calls, [])
 
     def test_unanswered_episode_is_investigated_again_after_the_repage_window(self) -> None:
@@ -521,6 +550,7 @@ class RestartAndDiskTests(TestCase):
         deploys: list | None = None,
         probe: str = "1",
         record_ok: bool = True,
+        also_resolve: bool = False,
     ):
         phone, ledger = RecordingPhone(), RecordingPhone()
         if not record_ok:
@@ -534,15 +564,19 @@ class RestartAndDiskTests(TestCase):
             now_func=lambda: datetime.fromisoformat(now),
         )
         agent.handle(GRAFANA_RESTART, background=False)
+        if also_resolve:
+            agent.handle({**GRAFANA_RESTART, "status": "resolved"}, background=False)
         agent._tmp.cleanup()  # type: ignore[attr-defined]
         return phone, ledger
 
     def test_a_healthy_recreate_during_a_recent_deploy_is_recorded_and_not_phoned(self) -> None:
-        phone, ledger = self.quiet_run()
+        phone, ledger = self.quiet_run(also_resolve=True)
         self.assertEqual(phone.calls, [])
-        self.assertEqual(len(ledger.calls), 1)
+        self.assertEqual(len(ledger.calls), 2)
         self.assertEqual(ledger.calls[0]["title"], "Homelab: homebox restarted")
-        self.assertTrue(ledger.calls[0]["tag"].startswith("avail-9f2c1a7b3d4e5f60-"))
+        self.assertTrue(ledger.calls[0]["tag"].endswith("-firing"))
+        self.assertTrue(ledger.calls[1]["tag"].endswith("-resolved"))
+        self.assertNotIn("is back.", ledger.calls[1]["message"])
         self.assertIn("recreated", ledger.calls[0]["message"])
 
     def test_a_crash_loop_during_a_deploy_still_pages(self) -> None:
@@ -561,10 +595,17 @@ class RestartAndDiskTests(TestCase):
         self.assertEqual(len(phone.calls), 1)
         self.assertEqual(ledger.calls, [])
 
-    def test_a_failing_probe_during_a_deploy_still_pages(self) -> None:
+    def test_a_probe_sample_during_a_deploy_recreate_is_recorded_and_not_phoned(self) -> None:
         phone, ledger = self.quiet_run(probe="0")
-        self.assertEqual(len(phone.calls), 1)
-        self.assertEqual(ledger.calls, [])
+        self.assertEqual(phone.calls, [])
+        self.assertEqual(len(ledger.calls), 2)
+        self.assertTrue(ledger.calls[1]["tag"].endswith("-resolved"))
+
+    def test_a_container_still_starting_during_a_deploy_is_recorded_and_not_phoned(self) -> None:
+        container = {**running("2026-12-11T01:20:30Z"), "health": "starting"}
+        phone, ledger = self.quiet_run(container=container)
+        self.assertEqual(phone.calls, [])
+        self.assertEqual(len(ledger.calls), 2)
 
     def test_a_recreate_long_after_the_deploy_started_still_pages(self) -> None:
         phone, ledger = self.quiet_run(now="2026-12-11T01:40:00+00:00")
@@ -576,9 +617,118 @@ class RestartAndDiskTests(TestCase):
         self.assertEqual(len(phone.calls), 1)
         self.assertEqual(ledger.calls, [])
 
-    def test_when_the_ledger_record_fails_the_deploy_restart_still_pages(self) -> None:
+    def test_when_the_ledger_record_fails_the_deploy_restart_still_stays_quiet(self) -> None:
         phone, _ledger = self.quiet_run(record_ok=False)
+        self.assertEqual(phone.calls, [])
+
+    def test_a_state_error_after_a_planned_restart_does_not_phone(self) -> None:
+        phone = RecordingPhone()
+        agent, _state = investigator(
+            phone,
+            record_ledger=RecordingPhone(),
+            inspect_container=lambda _name: running("2026-12-11T01:20:30Z"),
+            read_deploys=lambda: [DEPLOY],
+            query_prometheus=prom({"probe_success": "1"}),
+            now_func=lambda: datetime.fromisoformat("2026-12-11T01:22:00+00:00"),
+        )
+        self.addCleanup(agent._tmp.cleanup)  # type: ignore[attr-defined]
+        with patch.object(agent.state, "update_availability_episode", side_effect=OSError("disk full")):
+            agent.handle(GRAFANA_RESTART, background=False)
+        self.assertEqual(phone.calls, [])
+
+    def test_quiet_marker_survives_the_evidence_cut(self) -> None:
+        blob = _evidence_json({"quiet_deploy": True, "last_log": "x" * 9000, "service": "homebox"})
+        self.assertLessEqual(len(blob), 8000)
+        self.assertTrue(_episode_quiet({"evidence_json": blob[:40]}))
+
+    def test_a_probe_down_alert_during_a_deploy_still_pages(self) -> None:
+        phone, ledger = RecordingPhone(), RecordingPhone()
+        agent, _state = investigator(
+            phone,
+            record_ledger=ledger,
+            inspect_container=lambda _name: running("2026-12-11T01:20:30Z"),
+            read_deploys=lambda: [DEPLOY],
+            query_prometheus=prom({"probe_success": "0"}),
+            now_func=lambda: datetime.fromisoformat("2026-12-11T01:22:00+00:00"),
+            ask_worker=lambda _evidence: None,
+            ask_model=lambda _evidence: None,
+        )
+        self.addCleanup(agent._tmp.cleanup)  # type: ignore[attr-defined]
+        agent.handle(
+            grafana_alert("homelab_http_probe_down", alertname="Probe down", service="homebox"),
+            background=False,
+        )
         self.assertEqual(len(phone.calls), 1)
+        self.assertEqual(ledger.calls, [])
+
+    def test_a_grafana_restart_uses_that_container_not_a_running_sibling(self) -> None:
+        seen: list[str] = []
+
+        def inspect(name: str) -> dict:
+            seen.append(name)
+            if name == "homelab-monitor-prometheus":
+                return {**running("2026-12-08T06:41:00Z"), "name": name}
+            return {**running("2026-12-11T01:18:00Z"), "name": name}
+
+        catalog = ServiceCatalog(
+            services=(
+                ServiceMetadata(
+                    name="homelab-monitor",
+                    containers=("homelab-monitor-prometheus", "homelab-monitor-grafana"),
+                    images=(),
+                    source_repo=None,
+                    source_path_hint=None,
+                    issue_repo="feocco/homelab-config",
+                    deploy_repo="feocco/homelab-config",
+                    deploy_path="services/homelab-monitor",
+                    runbook_url=None,
+                ),
+            ),
+            default_issue_repo="feocco/homelab-config",
+        )
+        phone, ledger = RecordingPhone(), RecordingPhone()
+        agent, _state = investigator(
+            phone,
+            catalog=catalog,
+            record_ledger=ledger,
+            inspect_container=inspect,
+            read_deploys=lambda: [DEPLOY],
+            query_prometheus=prom({"probe_success": "1"}),
+            now_func=lambda: datetime.fromisoformat("2026-12-11T01:22:00+00:00"),
+            ask_worker=lambda _evidence: None,
+            ask_model=lambda _evidence: None,
+        )
+        self.addCleanup(agent._tmp.cleanup)  # type: ignore[attr-defined]
+        agent.handle(
+            grafana_alert(
+                "homelab_container_restart",
+                alertname="Important container restarted",
+                service="homelab-monitor-grafana",
+            ),
+            background=False,
+        )
+        self.assertEqual(seen, ["homelab-monitor-grafana"])
+        self.assertEqual(phone.calls, [])
+        self.assertIn("deploy run started", ledger.calls[0]["message"])
+        self.assertNotIn("no deploy run near it", ledger.calls[0]["message"])
+
+    def test_claim_ledger_retries_until_the_broker_accepts(self) -> None:
+        calls: list[int] = []
+
+        def record() -> bool:
+            calls.append(1)
+            return len(calls) == 3
+
+        pauses: list[float] = []
+        self.assertTrue(claim_ledger(record, attempts=4, pause=pauses.append))
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(pauses, [2, 2])
+
+    def test_claim_ledger_gives_up_without_raising(self) -> None:
+        def record() -> bool:
+            raise OSError("connection refused")
+
+        self.assertFalse(claim_ledger(record, attempts=2, pause=lambda _seconds: None))
 
     def test_disk_alert_reads_prometheus_values_at_their_real_length(self) -> None:
         # Values copied from the live Prometheus: about 17 digits each.

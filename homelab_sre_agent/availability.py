@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -239,12 +240,14 @@ class AvailabilityInvestigator:
         return notified is not None and self.now_func() - notified >= REPAGE_AFTER
 
     def _handle_resolved(self, alert: AvailabilityAlert, *, background: bool) -> dict[str, Any]:
-        if alert.kind in {"restart", "oom"}:
-            return {"service": alert.service, "status": "no_resolve_notice", "tag": alert.tag("resolved")}
         self.state.claim_availability_episode(alert.episode_key, alert.service, self.now_func())
         row = self.state.get_availability_episode(alert.episode_key)
         if row is not None and row["resolve_notified_at"]:
             return {"service": alert.service, "status": "duplicate", "tag": alert.tag("resolved")}
+        if row is not None and _episode_quiet(row):
+            if self._record_resolved(alert, row):
+                return {"service": alert.service, "status": "recorded", "tag": alert.tag("resolved")}
+            return {"service": alert.service, "status": "resolve_pending", "tag": alert.tag("resolved")}
         if row is not None and row["firing_notified_at"]:
             self._send_resolve(alert)
             return {"service": alert.service, "status": "resolved", "tag": alert.tag("resolved")}
@@ -266,14 +269,18 @@ class AvailabilityInvestigator:
                 read_disk=self.read_disk,
             )
             cause = self._cause(evidence)
-            self.state.update_availability_episode(
-                alert.episode_key,
-                cause=cause.text if cause else None,
-                evidence_json=json.dumps(evidence, sort_keys=True)[:8000],
-            )
-            message = unavailable_message(alert) if cause is None else firing_message(alert, cause, evidence)
-            if self._quiet_deploy_restart(alert, evidence) and self._record_quietly(alert, message):
+            quiet = self._quiet_deploy_restart(alert, evidence)
+            if quiet:
+                evidence["quiet_deploy"] = True
+                try:
+                    self._remember(alert, cause, evidence)
+                    message = unavailable_message(alert) if cause is None else firing_message(alert, cause, evidence)
+                    self._record_quietly(alert, message)
+                except Exception:
+                    LOGGER.exception("Planned restart of %s stayed quiet", alert.service)
                 return
+            self._remember(alert, cause, evidence)
+            message = unavailable_message(alert) if cause is None else firing_message(alert, cause, evidence)
             sent = self.phone(
                 title=alert.title,
                 message=message,
@@ -291,13 +298,21 @@ class AvailabilityInvestigator:
             LOGGER.exception("Availability investigation failed for %s", alert.service)
             self._send_unavailable(alert)
 
-    def _quiet_deploy_restart(self, alert: AvailabilityAlert, evidence: dict[str, Any]) -> bool:
-        """A restart alert for a container a deploy recreated, healthy and running now, does not page.
+    def _remember(self, alert: AvailabilityAlert, cause: Cause | None, evidence: dict[str, Any]) -> None:
+        self.state.update_availability_episode(
+            alert.episode_key,
+            cause=cause.text if cause else None,
+            evidence_json=_evidence_json(evidence),
+        )
 
-        It stays quiet only when a deploy run started within the last 15 minutes and
-        within 45 minutes before the container's latest start, Docker did not restart
-        the container (restart count above 0 is a crash), and no health check or probe
-        says it is unhealthy. Anything else still pages.
+    def _quiet_deploy_restart(self, alert: AvailabilityAlert, evidence: dict[str, Any]) -> bool:
+        """A restart alert for a container a deploy recreated does not page.
+
+        The deploy run started within the last 15 minutes and within 45 minutes
+        before this container's start, and Docker did not restart it (a restart
+        count above 0 is a crash). A health check that has already failed still
+        pages. A probe sample taken at the recreate does not: the container has
+        just started, and a probe that stays down is the probe-down alert.
         """
         if alert.kind != "restart" or self.record_ledger is None:
             return False
@@ -307,9 +322,7 @@ class AvailabilityInvestigator:
         restarts = container.get("restart_count")
         if isinstance(restarts, int) and restarts > 0:
             return False
-        if container.get("health") not in (None, "", "healthy"):
-            return False
-        if str(evidence.get("probe_success") or "") == "0":
+        if container.get("health") not in (None, "", "healthy", "starting"):
             return False
         deploy = evidence.get("restart_deploy")
         if not isinstance(deploy, dict):
@@ -321,20 +334,43 @@ class AvailabilityInvestigator:
         return timedelta(0) <= age <= DEPLOY_RESTART_QUIET
 
     def _record_quietly(self, alert: AvailabilityAlert, message: str) -> bool:
-        """Write the ledger row without a push, so the raw fallback is deduped too."""
-        assert self.record_ledger is not None
-        try:
-            recorded = self.record_ledger(title=alert.title, message=message, tag=alert.tag("firing"))
-        except Exception:
-            LOGGER.exception("Recording a quiet deploy restart failed for %s", alert.service)
-            return False
+        """Claim the firing and resolved tags without a push, so the raw fallback is deduped too.
+
+        A failed write does not fall through to the phone. A planned restart stays silent.
+        """
+        firing = self._record_tag(alert.title, message, alert.tag("firing"))
+        resolved = self._record_tag(alert.title, message, alert.tag("resolved"))
+        now = self.now_func().isoformat(timespec="seconds")
+        fields: dict[str, object] = {}
+        if firing:
+            fields["firing_notified_at"] = now
+        if resolved:
+            fields["resolve_notified_at"] = now
+            fields["resolve_pending"] = 0
+        if fields:
+            self.state.update_availability_episode(alert.episode_key, **fields)
+        if firing and resolved:
+            LOGGER.info("Deploy restart of %s recorded without a phone push", alert.service)
+        return firing and resolved
+
+    def _record_resolved(self, alert: AvailabilityAlert, row: Any) -> bool:
+        cause = str(row["cause"] or "").strip() or scrub(alert.summary, limit=200)
+        recorded = self._record_tag(alert.title, cause, alert.tag("resolved"))
         if recorded:
             self.state.update_availability_episode(
                 alert.episode_key,
-                firing_notified_at=self.now_func().isoformat(timespec="seconds"),
+                resolve_notified_at=self.now_func().isoformat(timespec="seconds"),
+                resolve_pending=0,
             )
-            LOGGER.info("Deploy restart of %s recorded without a phone push", alert.service)
-        return bool(recorded)
+        return recorded
+
+    def _record_tag(self, title: str, message: str, tag: str) -> bool:
+        assert self.record_ledger is not None
+        try:
+            return bool(self.record_ledger(title=title, message=message, tag=tag))
+        except Exception:
+            LOGGER.exception("Recording %s without a phone push failed", tag)
+            return False
 
     def _cause(self, evidence: dict[str, Any]) -> Cause | None:
         for ask in (self.ask_worker, self.ask_model):
@@ -353,10 +389,9 @@ class AvailabilityInvestigator:
         return cause_from_evidence(evidence)
 
     def _send_resolve(self, alert: AvailabilityAlert) -> None:
-        if alert.kind == "disk":
-            title, message = f"Homelab: {alert.alert_name} cleared", f"{alert.alert_name} cleared."
-        else:
-            title, message = f"Homelab: {alert.service} is back", f"{alert.service} is back."
+        row = self.state.get_availability_episode(alert.episode_key)
+        message = resolve_message(alert, row, self.now_func())
+        title = f"Homelab: {alert.alert_name} cleared" if alert.kind == "disk" else f"Homelab: {alert.service} is back"
         sent = self.phone(title=title, message=message, tag=alert.tag("resolved"))
         if sent:
             self.state.update_availability_episode(
@@ -404,6 +439,10 @@ def collect_evidence(
         return collect_disk_evidence(alert, query_prometheus=query_prometheus, read_disk=read_disk)
     meta = _metadata(catalog, alert.service)
     containers = meta[0] if meta else (alert.service,)
+    # The alert's name label is one container. A sibling that is merely running
+    # has its own start time and would hide the container that just came up.
+    if alert.service in containers:
+        containers = (alert.service,)
     source_repo = meta[1] if meta else None
     deploy_path = meta[2] if meta else f"services/{alert.service}"
     container = _first_container(containers, inspect_container)
@@ -471,6 +510,24 @@ def cause_from_evidence(evidence: dict[str, Any]) -> Cause | None:
     if str(evidence.get("probe_success") or "") == "0":
         return Cause("suspected", f"{service} is failing its health probe.")
     return None
+
+
+def resolve_message(alert: AvailabilityAlert, row: Any, now: datetime) -> str:
+    """Recovery text. The cause recorded on the episode is the reason. Never a bare 'is back.'"""
+    cause = ""
+    if row is not None and row["cause"]:
+        cause = str(row["cause"]).strip()
+    if not cause:
+        cause = scrub(alert.summary, limit=200)
+    if alert.kind == "disk":
+        return f"{alert.alert_name} cleared. Reason: {cause}."
+    duration = ""
+    if alert.kind == "down":
+        started = _parse_time(alert.starts_at)
+        if started is not None:
+            minutes = max(0, round((now - started).total_seconds() / 60))
+            duration = f" It was down {minutes} min."
+    return f"{alert.service} is back. Reason: {cause}.{duration}"
 
 
 def firing_message(alert: AvailabilityAlert, cause: Cause, evidence: dict[str, Any]) -> str:
@@ -619,6 +676,45 @@ def _deploy_before_start(container: dict[str, Any] | None, deploys: list[dict[st
         if created is not None and created <= started <= created + DEPLOY_WINDOW:
             return {**run, "minutes_before_start": round((started - created).total_seconds() / 60)}
     return None
+
+
+def _evidence_json(evidence: dict[str, Any]) -> str:
+    """The quiet flag stays in the first bytes. The column is cut at 8000, and a cut must not page."""
+    body = json.dumps(evidence, sort_keys=True)
+    if evidence.get("quiet_deploy") is True:
+        body = '{"quiet_deploy": true, ' + body[1:]
+    return body[:8000]
+
+
+def _episode_quiet(row: Any) -> bool:
+    raw = row["evidence_json"] if row is not None else None
+    if not isinstance(raw, str) or not raw:
+        return False
+    if raw.startswith('{"quiet_deploy": true'):
+        return True
+    try:
+        evidence = json.loads(raw)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(evidence, dict) and evidence.get("quiet_deploy") is True
+
+
+def claim_ledger(
+    record: Callable[[], bool],
+    *,
+    attempts: int = 8,
+    pause: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Retry a ledger write. The broker can be the container that just restarted."""
+    for attempt in range(max(1, attempts)):
+        try:
+            if record():
+                return True
+        except Exception:
+            LOGGER.exception("Ledger record failed")
+        if attempt + 1 < attempts:
+            pause(2)
+    return False
 
 
 def _parse_time(value: object) -> datetime | None:
