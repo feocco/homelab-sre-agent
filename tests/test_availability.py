@@ -342,6 +342,41 @@ def run_one(payload: dict, **sources) -> RecordingPhone:
     return phone
 
 
+# Grafana webhook as homelab-sre-agent receives it, trimmed to the fields it reads.
+GRAFANA_RESTART = {
+    "receiver": "homelab-investigate",
+    "status": "firing",
+    "alerts": [
+        {
+            "status": "firing",
+            "labels": {
+                "alertname": "Important container restarted",
+                "grafana_folder": "Homelab",
+                "investigate": "availability",
+                "name": "homebox",
+                "rule_uid": "homelab_container_restart",
+                "severity": "critical",
+            },
+            "annotations": {
+                "summary": "An important Docker container restarted.",
+                "description": "Check recent logs and deploy history for the affected service.",
+            },
+            "startsAt": "2026-12-11T01:21:00Z",
+            "endsAt": "0001-01-01T00:00:00Z",
+            "fingerprint": "9f2c1a7b3d4e5f60",
+        }
+    ],
+    "groupLabels": {"alertname": "Important container restarted"},
+    "title": "[FIRING:1] Important container restarted",
+}
+DEPLOY = {
+    "conclusion": "success",
+    "date": "2026-12-11T01:13:00Z",
+    "url": "https://github.com/feocco/homelab-config/actions/runs/1",
+    "sha": "abc1234",
+}
+
+
 class RestartAndDiskTests(TestCase):
     RESTART = grafana_alert("homelab_container_restart", alertname="Important container restarted", service="homebox")
 
@@ -477,6 +512,73 @@ class RestartAndDiskTests(TestCase):
         self.assertIn("Docker holds 61 GB: images 38 (21 unused), volumes 14, build cache 9", message)
         self.assertIn("351 GB is outside Docker", message)
         self.assertIn("alerting/grafana/homelab_root_disk_full/view", message)
+
+    def quiet_run(
+        self,
+        *,
+        now: str = "2026-12-11T01:22:00+00:00",
+        container: dict | None = None,
+        deploys: list | None = None,
+        probe: str = "1",
+        record_ok: bool = True,
+    ):
+        phone, ledger = RecordingPhone(), RecordingPhone()
+        if not record_ok:
+            ledger = RecordingPhone(ok=False)
+        agent, _state = investigator(
+            phone,
+            record_ledger=ledger,
+            inspect_container=lambda _name: container or running("2026-12-11T01:20:30Z"),
+            read_deploys=lambda: [DEPLOY] if deploys is None else deploys,
+            query_prometheus=prom({"probe_success": probe}),
+            now_func=lambda: datetime.fromisoformat(now),
+        )
+        agent.handle(GRAFANA_RESTART, background=False)
+        agent._tmp.cleanup()  # type: ignore[attr-defined]
+        return phone, ledger
+
+    def test_a_healthy_recreate_during_a_recent_deploy_is_recorded_and_not_phoned(self) -> None:
+        phone, ledger = self.quiet_run()
+        self.assertEqual(phone.calls, [])
+        self.assertEqual(len(ledger.calls), 1)
+        self.assertEqual(ledger.calls[0]["title"], "Homelab: homebox restarted")
+        self.assertTrue(ledger.calls[0]["tag"].startswith("avail-9f2c1a7b3d4e5f60-"))
+        self.assertIn("recreated", ledger.calls[0]["message"])
+
+    def test_a_crash_loop_during_a_deploy_still_pages(self) -> None:
+        phone, ledger = self.quiet_run(container=running("2026-12-11T01:20:30Z", restarts=3))
+        self.assertEqual(len(phone.calls), 1)
+        self.assertEqual(ledger.calls, [])
+
+    def test_one_docker_restart_during_a_deploy_still_pages(self) -> None:
+        phone, ledger = self.quiet_run(container=running("2026-12-11T01:20:30Z", restarts=1))
+        self.assertEqual(len(phone.calls), 1)
+        self.assertEqual(ledger.calls, [])
+
+    def test_an_unhealthy_container_during_a_deploy_still_pages(self) -> None:
+        container = {**running("2026-12-11T01:20:30Z"), "health": "unhealthy"}
+        phone, ledger = self.quiet_run(container=container)
+        self.assertEqual(len(phone.calls), 1)
+        self.assertEqual(ledger.calls, [])
+
+    def test_a_failing_probe_during_a_deploy_still_pages(self) -> None:
+        phone, ledger = self.quiet_run(probe="0")
+        self.assertEqual(len(phone.calls), 1)
+        self.assertEqual(ledger.calls, [])
+
+    def test_a_recreate_long_after_the_deploy_started_still_pages(self) -> None:
+        phone, ledger = self.quiet_run(now="2026-12-11T01:40:00+00:00")
+        self.assertEqual(len(phone.calls), 1)
+        self.assertEqual(ledger.calls, [])
+
+    def test_a_restart_with_no_deploy_still_pages(self) -> None:
+        phone, ledger = self.quiet_run(deploys=[])
+        self.assertEqual(len(phone.calls), 1)
+        self.assertEqual(ledger.calls, [])
+
+    def test_when_the_ledger_record_fails_the_deploy_restart_still_pages(self) -> None:
+        phone, _ledger = self.quiet_run(record_ok=False)
+        self.assertEqual(len(phone.calls), 1)
 
     def test_disk_alert_reads_prometheus_values_at_their_real_length(self) -> None:
         # Values copied from the live Prometheus: about 17 digits each.
