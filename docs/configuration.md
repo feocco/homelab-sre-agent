@@ -38,6 +38,8 @@ This private app repo should keep only examples and the code contract.
 - Skips lines that match an active entry in `SRE_SUPPRESSIONS_PATH`.
 - Serves a read-only incident dashboard at `/incidents` on the same HTTP
   service. Keep this route on the private homelab path.
+- Treats `SRE_LOCAL_HOST` (default `macmini`) as this machine. Availability
+  alerts read container state only for that host.
 
 ## Core Runtime Variables
 
@@ -56,6 +58,7 @@ SRE_INCIDENT_WORKER_URL=http://homelab-incident-worker:8095
 SRE_LIFECYCLE_SWEEP_SECONDS=900
 SRE_SUPPRESSIONS_PATH=/app/config/suppressions.yaml
 SRE_HTTP_TIMEOUT_SECONDS=10
+SRE_LOCAL_HOST=macmini
 GITHUB_AUTH_MODE=app
 GITHUB_APP_ID=<app-id>
 GITHUB_APP_INSTALLATION_ID=<installation-id>

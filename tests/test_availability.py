@@ -15,6 +15,7 @@ from urllib.request import Request, urlopen
 
 from homelab_sre_agent.availability import (
     AvailabilityInvestigator,
+    Cause,
     _episode_quiet,
     _evidence_json,
     ask_model_cause,
@@ -800,6 +801,382 @@ class RestartAndDiskTests(TestCase):
             {"images_gb": 38.0, "images_unused_gb": 8.0, "volumes_gb": 14.0, "build_cache_gb": 9.0, "total_gb": 61.0},
         )
         self.assertEqual(docker.calls, ["df"])
+
+
+NAS_DOWN_AT = "2026-12-15T13:19:00Z"
+NAS_HOST = "nasfeo"
+UNREACHABLE_SENTENCE = (
+    "host nasfeo is unreachable: all 4 of its probes are failing since "
+    "2026-12-15T13:19:00Z; check power and network on the host."
+)
+NOT_ON_HOST = "container pi-hole is not on this host, so nothing answers its health check."
+
+
+def host_alert(
+    *,
+    service: str,
+    host: str,
+    fingerprint: str,
+    starts: str = NAS_DOWN_AT,
+    rule_uid: str = "homelab_http_probe_down",
+    status: str = "firing",
+) -> dict:
+    return {
+        "receiver": "homelab-investigate",
+        "status": status,
+        "alerts": [
+            {
+                "status": status,
+                "labels": {
+                    "alertname": "HTTP probe down",
+                    "grafana_folder": "Homelab",
+                    "investigate": "availability",
+                    "service": service,
+                    "host": host,
+                    "rule_uid": rule_uid,
+                    "severity": "critical",
+                },
+                "annotations": {
+                    "summary": f"{service} HTTP probe is down",
+                    "description": "Check the container, health path, and networking.",
+                },
+                "startsAt": starts,
+                "endsAt": "0001-01-01T00:00:00Z",
+                "fingerprint": fingerprint,
+            }
+        ],
+        "groupLabels": {"alertname": "HTTP probe down", "service": service},
+        "title": f"[FIRING:1] HTTP probe down {service}",
+    }
+
+
+def nas_services() -> list[tuple[str, str]]:
+    return [
+        ("pi-hole", "a1b2c3d4e5f60718"),
+        ("portainer", "b2c3d4e5f6071829"),
+        ("homelab-smoke-signal", "c3d4e5f60718293a"),
+        ("synology-dsm", "d4e5f60718293a4b"),
+    ]
+
+
+def nas_down_query(expr: str) -> str | None:
+    if expr.startswith("count(probe_success") and 'host="nasfeo"' in expr:
+        return "4"
+    if expr.startswith("max(probe_success") and 'host="nasfeo"' in expr:
+        return "0"
+    if "probe_success" in expr and 'host="nasfeo"' in expr:
+        return "0"
+    return None
+
+
+def worker_says_not_on_this_host(_evidence: dict) -> Cause:
+    return Cause("concrete", NOT_ON_HOST)
+
+
+class HostUnreachableTests(TestCase):
+    def test_one_unreachable_host_phones_once_across_separate_alerts(self) -> None:
+        clock = [datetime(2026, 12, 15, 13, 19, tzinfo=UTC)]
+        phone, ledger = RecordingPhone(), RecordingPhone()
+        inspected: list[str] = []
+
+        def inspect(name: str) -> dict:
+            inspected.append(name)
+            return {"name": name, "status": "absent"}
+
+        agent, _state = investigator(
+            phone,
+            record_ledger=ledger,
+            inspect_container=inspect,
+            query_prometheus=nas_down_query,
+            ask_worker=worker_says_not_on_this_host,
+            ask_model=lambda _evidence: None,
+            now_func=lambda: clock[0],
+        )
+        self.addCleanup(agent._tmp.cleanup)  # type: ignore[attr-defined]
+        payloads = [
+            host_alert(service=service, host=NAS_HOST, fingerprint=fingerprint)
+            for service, fingerprint in nas_services()
+        ]
+        for payload in payloads:
+            agent.handle(payload, background=False)
+
+        self.assertEqual(inspected, [])
+        self.assertEqual(len(phone.calls), 1)
+        self.assertEqual(phone.calls[0]["title"], "Homelab: nasfeo unreachable")
+        self.assertIn(UNREACHABLE_SENTENCE, phone.calls[0]["message"])
+        self.assertNotIn("not on this host", phone.calls[0]["message"])
+        self.assertNotIn("is down.", phone.calls[0]["message"])
+        host_tag = availability_tag(f"host-{NAS_HOST}", NAS_DOWN_AT, "firing")
+        fired = {availability_tag(fingerprint, NAS_DOWN_AT, "firing") for _service, fingerprint in nas_services()}
+        self.assertEqual(phone.calls[0]["tag"], host_tag)
+        self.assertEqual({call["tag"] for call in ledger.calls}, fired)
+        self.assertEqual(len(ledger.calls), 4)
+        for call in ledger.calls:
+            self.assertNotIn("not on this host", call["message"])
+
+        clock[0] += timedelta(hours=1)
+        for payload in payloads:
+            agent.handle(payload, background=False)
+        self.assertEqual(len(phone.calls), 1)
+
+        clock[0] += timedelta(hours=2, minutes=45)
+        for payload in payloads:
+            agent.handle(payload, background=False)
+        self.assertEqual(len(phone.calls), 2)
+        self.assertEqual(phone.calls[1]["title"], "Homelab: nasfeo unreachable")
+        self.assertEqual(phone.calls[1]["tag"], phone.calls[0]["tag"])
+        self.assertIn(UNREACHABLE_SENTENCE, phone.calls[1]["message"])
+        self.assertNotIn("not on this host", phone.calls[1]["message"])
+
+    def test_a_service_on_two_hosts_reports_the_failing_host(self) -> None:
+        inspected: list[str] = []
+
+        def inspect(name: str) -> dict:
+            inspected.append(name)
+            return {
+                "name": name,
+                "status": "running",
+                "exit_code": 0,
+                "oom_killed": False,
+                "restart_count": 0,
+                "started_at": "2026-12-15T12:00:00Z",
+                "finished_at": None,
+            }
+
+        def query(expr: str) -> str | None:
+            if expr.startswith("max(probe_success") and 'host="nasfeo"' in expr:
+                return "1"
+            if expr.startswith("count(probe_success") and 'host="nasfeo"' in expr:
+                return "2"
+            if "probe_success" in expr and "homelab-log-watcher" in expr:
+                if 'host="nasfeo"' in expr:
+                    return "0"
+                return "1"
+            return None
+
+        phone = run_one(
+            host_alert(service="homelab-log-watcher", host=NAS_HOST, fingerprint="e5f60718293a4b5c"),
+            inspect_container=inspect,
+            query_prometheus=query,
+        )
+        message = phone.calls[0]["message"]
+        self.assertIn("homelab-log-watcher on nasfeo is failing its health probe.", message)
+        self.assertNotIn("investigation unavailable", message)
+        self.assertNotIn("not on this host", message)
+        self.assertNotIn("unreachable", message)
+        self.assertEqual(inspected, [])
+
+    def test_a_local_absent_container_still_says_not_on_this_host(self) -> None:
+        inspected: list[str] = []
+
+        def inspect(name: str) -> dict:
+            inspected.append(name)
+            return {"name": name, "status": "absent"}
+
+        phone = run_one(
+            host_alert(service="plant-monitor", host="macmini", fingerprint="f60718293a4b5c6d"),
+            inspect_container=inspect,
+        )
+        self.assertIn(
+            "container plant-monitor is not on this host, so nothing answers its health check.",
+            phone.calls[0]["message"],
+        )
+        self.assertEqual(inspected, ["plant-monitor"])
+
+    def test_up_targets_name_the_host_and_the_paging_alert_resolves_as_the_host(self) -> None:
+        inspected: list[str] = []
+
+        def inspect(name: str) -> dict:
+            inspected.append(name)
+            return {"name": name, "status": "absent"}
+
+        def query(expr: str) -> str | None:
+            if expr.startswith("count(probe_success") and 'host="nasfeo"' in expr:
+                return "0"
+            if expr.startswith("count(up") and 'host="nasfeo"' in expr:
+                return "3"
+            if expr.startswith("max(up") and 'host="nasfeo"' in expr:
+                return "0"
+            if "probe_success" in expr and 'host="nasfeo"' in expr:
+                return "0"
+            return None
+
+        phone = RecordingPhone()
+        agent, _state = investigator(
+            phone,
+            inspect_container=inspect,
+            query_prometheus=query,
+            ask_worker=worker_says_not_on_this_host,
+            ask_model=lambda _evidence: None,
+            now_func=lambda: datetime(2026, 12, 15, 13, 25, tzinfo=UTC),
+        )
+        self.addCleanup(agent._tmp.cleanup)  # type: ignore[attr-defined]
+        payload = host_alert(service="pi-hole", host=NAS_HOST, fingerprint="a1b2c3d4e5f60718")
+        agent.handle(payload, background=False)
+        agent.handle({**payload, "status": "resolved"}, background=False)
+
+        self.assertEqual(inspected, [])
+        self.assertEqual(len(phone.calls), 2)
+        self.assertIn(
+            "host nasfeo is unreachable: all 3 of its up targets are down since "
+            "2026-12-15T13:19:00Z; check power and network on the host.",
+            phone.calls[0]["message"],
+        )
+        self.assertNotIn("not on this host", phone.calls[0]["message"])
+        self.assertEqual(phone.calls[1]["message"], "host nasfeo is back.")
+        self.assertEqual(phone.calls[1]["title"], "Homelab: nasfeo is back")
+
+    def test_a_sibling_stays_quiet_when_the_ledger_is_missing(self) -> None:
+        phone = RecordingPhone()
+        agent, _state = investigator(
+            phone,
+            query_prometheus=nas_down_query,
+            ask_worker=worker_says_not_on_this_host,
+            ask_model=lambda _evidence: None,
+        )
+        self.addCleanup(agent._tmp.cleanup)  # type: ignore[attr-defined]
+        first = host_alert(service="pi-hole", host=NAS_HOST, fingerprint="a1b2c3d4e5f60718")
+        second = host_alert(service="portainer", host=NAS_HOST, fingerprint="b2c3d4e5f6071829")
+        agent.handle(first, background=False)
+        agent.handle(second, background=False)
+        again = agent.handle(second, background=False)
+
+        self.assertEqual(len(phone.calls), 1)
+        self.assertEqual(phone.calls[0]["title"], "Homelab: nasfeo unreachable")
+        self.assertEqual(again["alerts"][0]["status"], "duplicate")
+
+    def test_a_failed_sibling_ledger_write_does_not_phone(self) -> None:
+        phone, ledger = RecordingPhone(), RecordingPhone(ok=False)
+        agent, _state = investigator(
+            phone,
+            record_ledger=ledger,
+            query_prometheus=nas_down_query,
+            ask_worker=worker_says_not_on_this_host,
+            ask_model=lambda _evidence: None,
+        )
+        self.addCleanup(agent._tmp.cleanup)  # type: ignore[attr-defined]
+        agent.handle(host_alert(service="pi-hole", host=NAS_HOST, fingerprint="a1b2c3d4e5f60718"), background=False)
+        agent.handle(host_alert(service="portainer", host=NAS_HOST, fingerprint="b2c3d4e5f6071829"), background=False)
+        agent.handle(host_alert(service="portainer", host=NAS_HOST, fingerprint="b2c3d4e5f6071829"), background=False)
+
+        self.assertEqual(len(phone.calls), 1)
+        self.assertEqual(phone.calls[0]["tag"], availability_tag(f"host-{NAS_HOST}", NAS_DOWN_AT, "firing"))
+        service_tags = [call["tag"] for call in ledger.calls]
+        self.assertIn(availability_tag("b2c3d4e5f6071829", NAS_DOWN_AT, "firing"), service_tags)
+        self.assertNotIn(phone.calls[0]["tag"], service_tags)
+
+    def test_an_invalid_host_label_stays_on_the_local_socket(self) -> None:
+        inspected: list[str] = []
+
+        def inspect(name: str) -> dict:
+            inspected.append(name)
+            return {"name": name, "status": "absent"}
+
+        phone = run_one(
+            host_alert(service="plant-monitor", host="nas feo", fingerprint="f60718293a4b5c6d"),
+            inspect_container=inspect,
+        )
+        self.assertIn("not on this host", phone.calls[0]["message"])
+        self.assertEqual(inspected, ["plant-monitor"])
+
+    def test_alerts_a_minute_apart_in_one_outage_page_once(self) -> None:
+        clock = [datetime(2026, 12, 15, 13, 24, 5, tzinfo=UTC)]
+        phone, ledger = RecordingPhone(), RecordingPhone()
+        agent, _state = investigator(
+            phone,
+            record_ledger=ledger,
+            query_prometheus=nas_down_query,
+            ask_worker=worker_says_not_on_this_host,
+            ask_model=lambda _evidence: None,
+            now_func=lambda: clock[0],
+        )
+        self.addCleanup(agent._tmp.cleanup)  # type: ignore[attr-defined]
+        agent.handle(
+            host_alert(
+                service="pi-hole",
+                host=NAS_HOST,
+                fingerprint="a1b2c3d4e5f60718",
+                starts="2026-12-15T13:24:00Z",
+            ),
+            background=False,
+        )
+        clock[0] = datetime(2026, 12, 15, 13, 25, 5, tzinfo=UTC)
+        agent.handle(
+            host_alert(
+                service="portainer",
+                host=NAS_HOST,
+                fingerprint="b2c3d4e5f6071829",
+                starts="2026-12-15T13:25:00Z",
+            ),
+            background=False,
+        )
+
+        self.assertEqual(len(phone.calls), 1)
+        self.assertEqual(phone.calls[0]["tag"], availability_tag(f"host-{NAS_HOST}", "2026-12-15T13:24:00Z", "firing"))
+        self.assertEqual(
+            ledger.calls[-1]["tag"],
+            availability_tag("b2c3d4e5f6071829", "2026-12-15T13:25:00Z", "firing"),
+        )
+        self.assertNotIn(phone.calls[0]["tag"], {call["tag"] for call in ledger.calls})
+
+    def test_a_later_outage_of_the_same_host_pages_again(self) -> None:
+        clock = [datetime(2026, 12, 15, 13, 20, tzinfo=UTC)]
+        phone = RecordingPhone()
+        agent, _state = investigator(
+            phone,
+            query_prometheus=nas_down_query,
+            ask_worker=worker_says_not_on_this_host,
+            ask_model=lambda _evidence: None,
+            now_func=lambda: clock[0],
+        )
+        self.addCleanup(agent._tmp.cleanup)  # type: ignore[attr-defined]
+        agent.handle(host_alert(service="pi-hole", host=NAS_HOST, fingerprint="a1b2c3d4e5f60718"), background=False)
+        clock[0] += timedelta(hours=1, minutes=41)
+        agent.handle(
+            host_alert(
+                service="pi-hole",
+                host=NAS_HOST,
+                fingerprint="a1b2c3d4e5f60718",
+                starts="2026-12-15T15:00:00Z",
+            ),
+            background=False,
+        )
+
+        self.assertEqual(len(phone.calls), 2)
+        self.assertEqual(phone.calls[0]["tag"], availability_tag(f"host-{NAS_HOST}", NAS_DOWN_AT, "firing"))
+        self.assertEqual(
+            phone.calls[1]["tag"],
+            availability_tag(f"host-{NAS_HOST}", "2026-12-15T15:00:00Z", "firing"),
+        )
+        self.assertNotEqual(phone.calls[0]["tag"], phone.calls[1]["tag"])
+
+    def test_two_threads_page_one_unreachable_host_once(self) -> None:
+        phone = RecordingPhone()
+        agent, _state = investigator(
+            phone,
+            query_prometheus=nas_down_query,
+            ask_worker=worker_says_not_on_this_host,
+            ask_model=lambda _evidence: None,
+        )
+        self.addCleanup(agent._tmp.cleanup)  # type: ignore[attr-defined]
+        barrier = threading.Barrier(2)
+
+        def run(service: str, fingerprint: str) -> None:
+            barrier.wait()
+            agent.handle(host_alert(service=service, host=NAS_HOST, fingerprint=fingerprint), background=False)
+
+        threads = [
+            threading.Thread(target=run, args=("pi-hole", "a1b2c3d4e5f60718")),
+            threading.Thread(target=run, args=("portainer", "b2c3d4e5f6071829")),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        self.assertEqual(len(phone.calls), 1)
+        self.assertEqual(phone.calls[0]["tag"], availability_tag(f"host-{NAS_HOST}", NAS_DOWN_AT, "firing"))
+        self.assertIn(UNREACHABLE_SENTENCE, phone.calls[0]["message"])
 
 
 def make_service():

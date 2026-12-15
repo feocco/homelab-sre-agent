@@ -1,11 +1,12 @@
 """Read-only investigation for Grafana alerts that carry investigate=availability.
 
-Grafana posts the alert here first. This module reads container state, probe
-history, disk usage, and recent commits, asks the incident worker (then a
-configured model) for one cause sentence, falls back to a cause derived from the
-evidence, and phones Joe once. It never restarts a container, deletes anything,
-or starts a deploy. The phone tag matches homelab-functions so the delayed raw
-alert is dropped when this notification lands first.
+Grafana posts the alert here first. This module reads container state for the
+local host, probe history, disk usage, and recent commits, asks the incident
+worker (then a configured model) for one cause sentence, falls back to a cause
+derived from the evidence, and phones Joe once. An unreachable remote host is
+one phone page. It never restarts a container, deletes anything, or starts a
+deploy. The phone tag matches homelab-functions so the delayed raw alert is
+dropped when this notification lands first.
 """
 
 from __future__ import annotations
@@ -60,6 +61,7 @@ KIND_BY_RULE = {
 ROOT_DISK_FILTER = '{mountpoint=~"/|/System/Volumes/Data"}'
 DEPLOY_WINDOW = timedelta(minutes=45)
 REPAGE_AFTER = timedelta(hours=3, minutes=45)
+HOST_OUTAGE_GRACE = timedelta(minutes=15)
 DEPLOY_RESTART_QUIET = timedelta(minutes=15)
 
 
@@ -83,6 +85,13 @@ class AvailabilityAlert:
     @property
     def kind(self) -> str:
         return KIND_BY_RULE.get(self.rule_uid or "", "down")
+
+    @property
+    def host(self) -> str | None:
+        value = self.labels.get("host", "")
+        if SERVICE_RE.fullmatch(value):
+            return value
+        return None
 
     @property
     def alert_name(self) -> str:
@@ -188,6 +197,7 @@ class AvailabilityInvestigator:
         phone: Phone,
         record_ledger: Phone | None = None,
         now_func: Callable[[], datetime] | None = None,
+        local_host: str = "macmini",
     ) -> None:
         self.state = state
         self.catalog = catalog
@@ -203,6 +213,8 @@ class AvailabilityInvestigator:
         self.phone = phone
         self.record_ledger = record_ledger
         self.now_func = now_func or utc_now
+        self.local_host = local_host
+        self._host_page_lock = threading.Lock()
 
     def handle(self, payload: dict[str, Any], *, background: bool = True) -> dict[str, Any]:
         alerts = parse_grafana_webhook(payload)
@@ -267,8 +279,12 @@ class AvailabilityInvestigator:
                 read_commits=self.read_commits,
                 read_deploys=self.read_deploys,
                 read_disk=self.read_disk,
+                local_host=self.local_host,
             )
             cause = self._cause(evidence)
+            if evidence.get("host_unreachable"):
+                self._notify_unreachable_host(alert, cause, evidence)
+                return
             quiet = self._quiet_deploy_restart(alert, evidence)
             if quiet:
                 evidence["quiet_deploy"] = True
@@ -374,7 +390,64 @@ class AvailabilityInvestigator:
             LOGGER.exception("Recording %s without a phone push failed", tag)
             return False
 
+    def _notify_unreachable_host(self, alert: AvailabilityAlert, cause: Cause | None, evidence: dict[str, Any]) -> None:
+        """One phone page for every service alert on a host whose probes are all down.
+
+        The phone tag is the host outage, stored on that episode, so a 4 hour
+        repeat is the same tag homelab-functions already dedupes. Each service
+        tag is recorded on the ledger so its raw fallback does not also page.
+        """
+        host = str(evidence.get("host") or alert.host or "")
+        title = f"Homelab: {host} unreachable"
+        message = host_unreachable_message(alert, cause, evidence) if cause is not None else unavailable_message(alert)
+        self._remember(alert, cause, evidence)
+        with self._host_page_lock:
+            key = f"host-unreachable:{host}"
+            self.state.claim_availability_episode(key, host, self.now_func())
+            row = self.state.get_availability_episode(key)
+            if row is not None and _host_page_still_open(row, alert, repage_due=self._repage_due):
+                self._quiet_host_sibling(alert, title, message)
+                return
+            new_outage = row is None or _host_outage_is_new(row, alert)
+            tag = None if new_outage else _stored_phone_tag(row)
+            anchor = None if new_outage else _stored_anchor(row)
+            if not tag:
+                tag = availability_tag(f"host-{host}", alert.starts_at, "firing")
+            if not anchor:
+                anchor = alert.starts_at
+            sent = self.phone(title=title, message=message, tag=tag)
+            if not sent:
+                return
+            now = self.now_func().isoformat(timespec="seconds")
+            self.state.update_availability_episode(
+                key,
+                firing_notified_at=now,
+                evidence_json=json.dumps({"anchor": anchor, "phone_tag": tag}, sort_keys=True),
+            )
+            self.state.update_availability_episode(alert.episode_key, firing_notified_at=now)
+            self._record_service_tag(alert, title, message)
+
+    def _quiet_host_sibling(self, alert: AvailabilityAlert, title: str, message: str) -> None:
+        """Claim this service's firing tag without a second phone page for the same host."""
+        if not self._record_service_tag(alert, title, message):
+            return
+        now = self.now_func().isoformat(timespec="seconds")
+        self.state.update_availability_episode(
+            alert.episode_key,
+            firing_notified_at=now,
+            resolve_notified_at=now,
+            resolve_pending=0,
+        )
+
+    def _record_service_tag(self, alert: AvailabilityAlert, title: str, message: str) -> bool:
+        """Claim the service tag. No ledger means there is no raw fallback to claim."""
+        if self.record_ledger is None:
+            return True
+        return self._record_tag(title, message, alert.tag("firing"))
+
     def _cause(self, evidence: dict[str, Any]) -> Cause | None:
+        if evidence.get("host_unreachable"):
+            return cause_from_evidence(evidence)
         for ask in (self.ask_worker, self.ask_model):
             if ask is None:
                 continue
@@ -393,7 +466,13 @@ class AvailabilityInvestigator:
     def _send_resolve(self, alert: AvailabilityAlert) -> None:
         row = self.state.get_availability_episode(alert.episode_key)
         message = resolve_message(alert, row, self.now_func())
-        title = f"Homelab: {alert.alert_name} cleared" if alert.kind == "disk" else f"Homelab: {alert.service} is back"
+        host = _unreachable_host_name(str(row["cause"]) if row is not None and row["cause"] else "")
+        if host:
+            title = f"Homelab: {host} is back"
+        elif alert.kind == "disk":
+            title = f"Homelab: {alert.alert_name} cleared"
+        else:
+            title = f"Homelab: {alert.service} is back"
         sent = self.phone(title=title, message=message, tag=alert.tag("resolved"))
         if sent:
             self.state.update_availability_episode(
@@ -436,9 +515,17 @@ def collect_evidence(
     read_commits: CommitReader | None,
     read_deploys: DeployReader | None,
     read_disk: DiskReader | None = None,
+    local_host: str = "macmini",
 ) -> dict[str, Any]:
+    host = alert.host
+    remote = bool(host) and host != local_host
+    if remote:
+        inspect_container = None
+        read_logs = None
+        read_disk = None
     if alert.kind == "disk":
-        return collect_disk_evidence(alert, query_prometheus=query_prometheus, read_disk=read_disk)
+        evidence = collect_disk_evidence(alert, query_prometheus=query_prometheus, read_disk=read_disk)
+        return _with_host(evidence, host=host, local_host=local_host, unreachable=False, count=None, signal=None)
     meta = _metadata(catalog, alert.service)
     containers = meta[0] if meta else (alert.service,)
     # The alert's name label is one container. A sibling that is merely running
@@ -454,43 +541,52 @@ def collect_evidence(
             last_log = _last_line(read_logs(str(container.get("name") or alert.service)))
         except Exception:
             last_log = ""
-    probe_success = _query(
-        query_prometheus, f'probe_success{{job="blackbox-http",service="{alert.service}"}}', alert.service
-    )
-    probe_status = _query(
-        query_prometheus,
-        f'probe_http_status_code{{job="blackbox-http",service="{alert.service}"}}',
-        alert.service,
-    )
+    probe_success = _query(query_prometheus, _probe_expr("probe_success", alert.service, host), alert.service)
+    probe_status = _query(query_prometheus, _probe_expr("probe_http_status_code", alert.service, host), alert.service)
     app_commit = _first_commit(read_commits, source_repo, None)
     config_commit = _first_commit(read_commits, "feocco/homelab-config", deploy_path)
     deploys = _recent_deploys(read_deploys)
     deploy = deploys[0] if deploys else None
-    return {
-        "kind": alert.kind,
-        "service": alert.service,
-        "alert_started_at": alert.starts_at,
-        "restart_deploy": _deploy_before_start(container, deploys),
-        "summary": scrub(alert.summary, limit=200),
-        "container": container,
-        "probe_success": probe_success,
-        "probe_http_status": probe_status,
-        "last_log": last_log,
-        "app_commit": app_commit,
-        "config_commit": config_commit,
-        "deploy_run": deploy,
-    }
+    unreachable = False
+    count: int | None = None
+    signal: str | None = None
+    if remote and alert.kind == "down" and host:
+        unreachable, count, signal = _host_reachability(query_prometheus, host)
+    return _with_host(
+        {
+            "kind": alert.kind,
+            "service": alert.service,
+            "alert_started_at": alert.starts_at,
+            "restart_deploy": _deploy_before_start(container, deploys),
+            "summary": scrub(alert.summary, limit=200),
+            "container": container,
+            "probe_success": probe_success,
+            "probe_http_status": probe_status,
+            "last_log": last_log,
+            "app_commit": app_commit,
+            "config_commit": config_commit,
+            "deploy_run": deploy,
+        },
+        host=host,
+        local_host=local_host,
+        unreachable=unreachable,
+        count=count,
+        signal=signal,
+    )
 
 
 def cause_from_evidence(evidence: dict[str, Any]) -> Cause | None:
+    if evidence.get("host_unreachable"):
+        return _unreachable_cause(evidence)
     service = str(evidence.get("service") or "service")
     if evidence.get("kind") == "disk":
         return disk_cause(evidence)
     container = evidence.get("container") if isinstance(evidence.get("container"), dict) else None
     status_code = evidence.get("probe_http_status")
+    remote_host = _remote_host(evidence)
     if container and evidence.get("kind") in {"restart", "oom"} and container.get("status") == "running":
         return restart_cause(service, evidence, container)
-    if container:
+    if container and not (remote_host and str(container.get("status") or "") == "absent"):
         status = str(container.get("status") or "")
         exit_code = container.get("exit_code")
         restarts = container.get("restart_count")
@@ -507,6 +603,12 @@ def cause_from_evidence(evidence: dict[str, Any]) -> Cause | None:
             return Cause("concrete", f"container {service} is running and the probe got HTTP {status_code}.")
         if status == "running" and str(evidence.get("probe_success") or "") == "0":
             return Cause("suspected", f"container {service} is running but the health probe is failing.")
+    if remote_host:
+        if status_code not in {None, "", "0", "200"}:
+            return Cause("concrete", f"{service} on {remote_host} failed its health probe with HTTP {status_code}.")
+        if str(evidence.get("probe_success") or "") == "0":
+            return Cause("suspected", f"{service} on {remote_host} is failing its health probe.")
+        return None
     if status_code not in {None, "", "0", "200"}:
         return Cause("concrete", f"{service} failed its health probe with HTTP {status_code}.")
     if str(evidence.get("probe_success") or "") == "0":
@@ -515,10 +617,13 @@ def cause_from_evidence(evidence: dict[str, Any]) -> Cause | None:
 
 
 def resolve_message(alert: AvailabilityAlert, row: Any, now: datetime) -> str:
-    """Recovery text. The cause recorded on the episode is the reason. Never a bare 'is back.'"""
+    """Recovery text. The recorded cause is the reason. An unreachable host says that host is back."""
     cause = ""
     if row is not None and row["cause"]:
         cause = str(row["cause"]).strip()
+    host = _unreachable_host_name(cause)
+    if host:
+        return f"host {host} is back."
     if not cause:
         cause = scrub(alert.summary, limit=200)
     if alert.kind == "disk":
@@ -535,6 +640,15 @@ def resolve_message(alert: AvailabilityAlert, row: Any, now: datetime) -> str:
 def firing_message(alert: AvailabilityAlert, cause: Cause, evidence: dict[str, Any]) -> str:
     label = "Cause" if cause.kind == "concrete" else "Suspected cause"
     lines = [alert.headline, f"{label}: {scrub(cause.text, limit=240)}"]
+    evidence_lines = _evidence_lines(evidence)
+    if evidence_lines:
+        lines.append("Evidence: " + "; ".join(evidence_lines))
+    lines.extend(_links(alert, evidence))
+    return "\n".join(lines)
+
+
+def host_unreachable_message(alert: AvailabilityAlert, cause: Cause, evidence: dict[str, Any]) -> str:
+    lines = [scrub(cause.text, limit=240)]
     evidence_lines = _evidence_lines(evidence)
     if evidence_lines:
         lines.append("Evidence: " + "; ".join(evidence_lines))
@@ -606,6 +720,154 @@ def _first_container(names: tuple[str, ...], inspect_container: Inspector | None
         if inspected.get("status") not in {"absent", "unavailable"}:
             return inspected
     return found
+
+
+def _host_page_still_open(row: Any, alert: AvailabilityAlert, *, repage_due: Callable[[str], bool]) -> bool:
+    """The host was paged for this outage, and the 4 hour repeat is not due yet."""
+    notified_at = row["firing_notified_at"]
+    if not notified_at:
+        return False
+    if _host_outage_is_new(row, alert):
+        return False
+    return not repage_due(str(notified_at))
+
+
+def _host_outage_is_new(row: Any, alert: AvailabilityAlert) -> bool:
+    """A start more than 15 minutes after this outage's first start is a new outage.
+
+    Grafana can fire series from one host a minute apart. A repeat keeps the original startsAt.
+    """
+    notified_at = row["firing_notified_at"] if row is not None else None
+    if not notified_at:
+        return False
+    started = _parse_time(alert.starts_at)
+    anchor = _parse_time(_stored_anchor(row) or "")
+    if anchor is None:
+        anchor = _parse_time(str(notified_at))
+    if started is None or anchor is None:
+        return False
+    return started > anchor + HOST_OUTAGE_GRACE
+
+
+def _host_episode_evidence(row: Any) -> dict[str, Any]:
+    raw = row["evidence_json"] if row is not None else None
+    if not isinstance(raw, str) or not raw:
+        return {}
+    try:
+        evidence = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    return evidence if isinstance(evidence, dict) else {}
+
+
+def _stored_phone_tag(row: Any) -> str | None:
+    tag = _host_episode_evidence(row).get("phone_tag")
+    if isinstance(tag, str) and tag.startswith("avail-") and tag.endswith("-firing"):
+        return tag
+    return None
+
+
+def _stored_anchor(row: Any) -> str | None:
+    anchor = _host_episode_evidence(row).get("anchor")
+    if isinstance(anchor, str) and _parse_time(anchor) is not None:
+        return anchor
+    return None
+
+
+def _unreachable_host_name(cause: str) -> str | None:
+    if not cause.startswith("host ") or " is unreachable:" not in cause:
+        return None
+    words = cause.split()
+    if len(words) < 2 or not SERVICE_RE.fullmatch(words[1]):
+        return None
+    return words[1]
+
+
+def _probe_expr(metric: str, service: str, host: str | None) -> str:
+    labels = f'job="blackbox-http",service="{service}"'
+    if host:
+        labels = f'{labels},host="{host}"'
+    return f"{metric}{{{labels}}}"
+
+
+def _with_host(
+    evidence: dict[str, Any],
+    *,
+    host: str | None,
+    local_host: str,
+    unreachable: bool,
+    count: int | None,
+    signal: str | None,
+) -> dict[str, Any]:
+    if not host:
+        return evidence
+    evidence["host"] = host
+    evidence["local_host"] = local_host
+    evidence["host_unreachable"] = unreachable
+    evidence["host_probe_count"] = count
+    if signal:
+        evidence["host_signal"] = signal
+    return evidence
+
+
+def _remote_host(evidence: dict[str, Any]) -> str | None:
+    host = evidence.get("host")
+    if not isinstance(host, str) or not host:
+        return None
+    local = evidence.get("local_host")
+    if not isinstance(local, str) or not local:
+        local = "macmini"
+    if host == local:
+        return None
+    return host
+
+
+def _host_reachability(query_prometheus: PromQuery | None, host: str) -> tuple[bool, int | None, str | None]:
+    count, down = _signal_down(query_prometheus, host, "probe_success")
+    if down and count is not None:
+        return True, count, "probe"
+    if count is None or count == 0:
+        up_count, up_down = _signal_down(query_prometheus, host, "up")
+        if up_down and up_count is not None:
+            return True, up_count, "up"
+        return False, up_count if isinstance(up_count, int) else count, None
+    return False, count, None
+
+
+def _signal_down(query_prometheus: PromQuery | None, host: str, metric: str) -> tuple[int | None, bool]:
+    count_text = _query(query_prometheus, f'count({metric}{{host="{host}"}})', host)
+    count = _parse_int(count_text)
+    if count is None or count <= 0:
+        return count, False
+    max_text = _query(query_prometheus, f'max({metric}{{host="{host}"}})', host)
+    return count, _number(max_text) == 0
+
+
+def _parse_int(value: str | None) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
+def _unreachable_cause(evidence: dict[str, Any]) -> Cause:
+    host = str(evidence.get("host") or "host")
+    count = evidence.get("host_probe_count")
+    number = count if isinstance(count, int) else 0
+    started = re.sub(r"\.\d+", "", str(evidence.get("alert_started_at") or ""))
+    if evidence.get("host_signal") == "up":
+        text = (
+            f"host {host} is unreachable: all {number} of its up targets are down since {started}; "
+            "check power and network on the host."
+        )
+    else:
+        text = (
+            f"host {host} is unreachable: all {number} of its probes are failing since {started}; "
+            "check power and network on the host."
+        )
+    return Cause("concrete", text)
 
 
 def _query(query_prometheus: PromQuery | None, expr: str, service: str) -> str | None:

@@ -302,7 +302,7 @@ def docs_page(config: Config) -> str:
 
   <section class="endpoint">
     <div><span class="method">POST</span><code>/v1/alerts/availability</code></div>
-    <p>Accepts a Grafana availability alert, reads container and probe evidence, and phones one cause. It does not restart or deploy.</p>
+    <p>Accepts a Grafana availability alert, reads container and probe evidence, and phones one cause. It does not restart or deploy. Container state is read only for the local host, and one unreachable remote host is one phone page.</p>
   </section>
 
   <section class="endpoint">
@@ -489,6 +489,7 @@ def openapi_document() -> dict[str, Any]:
                     "description": (
                         "Accepts a Grafana webhook for a service-availability alert. "
                         "Reads container state, probe history, and recent commits, then phones one cause. "
+                        "Container state is read only for the local host, and one unreachable remote host is one phone page. "
                         "Authorization uses the incident token or the homelab-functions token."
                     ),
                     "security": [{"bearerAuth": []}],
