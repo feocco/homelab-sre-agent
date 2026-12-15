@@ -906,10 +906,11 @@ class HostUnreachableTests(TestCase):
         self.assertIn(UNREACHABLE_SENTENCE, phone.calls[0]["message"])
         self.assertNotIn("not on this host", phone.calls[0]["message"])
         self.assertNotIn("is down.", phone.calls[0]["message"])
+        host_tag = availability_tag(f"host-{NAS_HOST}", NAS_DOWN_AT, "firing")
         fired = {availability_tag(fingerprint, NAS_DOWN_AT, "firing") for _service, fingerprint in nas_services()}
-        self.assertEqual(phone.calls[0]["tag"], availability_tag("a1b2c3d4e5f60718", NAS_DOWN_AT, "firing"))
-        self.assertEqual({call["tag"] for call in ledger.calls}, fired - {phone.calls[0]["tag"]})
-        self.assertEqual(len(ledger.calls), 3)
+        self.assertEqual(phone.calls[0]["tag"], host_tag)
+        self.assertEqual({call["tag"] for call in ledger.calls}, fired)
+        self.assertEqual(len(ledger.calls), 4)
         for call in ledger.calls:
             self.assertNotIn("not on this host", call["message"])
 
@@ -923,6 +924,7 @@ class HostUnreachableTests(TestCase):
             agent.handle(payload, background=False)
         self.assertEqual(len(phone.calls), 2)
         self.assertEqual(phone.calls[1]["title"], "Homelab: nasfeo unreachable")
+        self.assertEqual(phone.calls[1]["tag"], phone.calls[0]["tag"])
         self.assertIn(UNREACHABLE_SENTENCE, phone.calls[1]["message"])
         self.assertNotIn("not on this host", phone.calls[1]["message"])
 
@@ -1022,6 +1024,7 @@ class HostUnreachableTests(TestCase):
         )
         self.assertNotIn("not on this host", phone.calls[0]["message"])
         self.assertEqual(phone.calls[1]["message"], "host nasfeo is back.")
+        self.assertEqual(phone.calls[1]["title"], "Homelab: nasfeo is back")
 
     def test_a_sibling_stays_quiet_when_the_ledger_is_missing(self) -> None:
         phone = RecordingPhone()
@@ -1057,7 +1060,10 @@ class HostUnreachableTests(TestCase):
         agent.handle(host_alert(service="portainer", host=NAS_HOST, fingerprint="b2c3d4e5f6071829"), background=False)
 
         self.assertEqual(len(phone.calls), 1)
-        self.assertEqual(ledger.calls[0]["tag"], availability_tag("b2c3d4e5f6071829", NAS_DOWN_AT, "firing"))
+        self.assertEqual(phone.calls[0]["tag"], availability_tag(f"host-{NAS_HOST}", NAS_DOWN_AT, "firing"))
+        service_tags = [call["tag"] for call in ledger.calls]
+        self.assertIn(availability_tag("b2c3d4e5f6071829", NAS_DOWN_AT, "firing"), service_tags)
+        self.assertNotIn(phone.calls[0]["tag"], service_tags)
 
     def test_an_invalid_host_label_stays_on_the_local_socket(self) -> None:
         inspected: list[str] = []
@@ -1072,6 +1078,65 @@ class HostUnreachableTests(TestCase):
         )
         self.assertIn("not on this host", phone.calls[0]["message"])
         self.assertEqual(inspected, ["plant-monitor"])
+
+    def test_a_later_outage_of_the_same_host_pages_again(self) -> None:
+        clock = [datetime(2026, 12, 15, 13, 20, tzinfo=UTC)]
+        phone = RecordingPhone()
+        agent, _state = investigator(
+            phone,
+            query_prometheus=nas_down_query,
+            ask_worker=worker_says_not_on_this_host,
+            ask_model=lambda _evidence: None,
+            now_func=lambda: clock[0],
+        )
+        self.addCleanup(agent._tmp.cleanup)  # type: ignore[attr-defined]
+        agent.handle(host_alert(service="pi-hole", host=NAS_HOST, fingerprint="a1b2c3d4e5f60718"), background=False)
+        clock[0] += timedelta(hours=1, minutes=41)
+        agent.handle(
+            host_alert(
+                service="pi-hole",
+                host=NAS_HOST,
+                fingerprint="a1b2c3d4e5f60718",
+                starts="2026-12-15T15:00:00Z",
+            ),
+            background=False,
+        )
+
+        self.assertEqual(len(phone.calls), 2)
+        self.assertEqual(phone.calls[0]["tag"], availability_tag(f"host-{NAS_HOST}", NAS_DOWN_AT, "firing"))
+        self.assertEqual(
+            phone.calls[1]["tag"],
+            availability_tag(f"host-{NAS_HOST}", "2026-12-15T15:00:00Z", "firing"),
+        )
+        self.assertNotEqual(phone.calls[0]["tag"], phone.calls[1]["tag"])
+
+    def test_two_threads_page_one_unreachable_host_once(self) -> None:
+        phone = RecordingPhone()
+        agent, _state = investigator(
+            phone,
+            query_prometheus=nas_down_query,
+            ask_worker=worker_says_not_on_this_host,
+            ask_model=lambda _evidence: None,
+        )
+        self.addCleanup(agent._tmp.cleanup)  # type: ignore[attr-defined]
+        barrier = threading.Barrier(2)
+
+        def run(service: str, fingerprint: str) -> None:
+            barrier.wait()
+            agent.handle(host_alert(service=service, host=NAS_HOST, fingerprint=fingerprint), background=False)
+
+        threads = [
+            threading.Thread(target=run, args=("pi-hole", "a1b2c3d4e5f60718")),
+            threading.Thread(target=run, args=("portainer", "b2c3d4e5f6071829")),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        self.assertEqual(len(phone.calls), 1)
+        self.assertEqual(phone.calls[0]["tag"], availability_tag(f"host-{NAS_HOST}", NAS_DOWN_AT, "firing"))
+        self.assertIn(UNREACHABLE_SENTENCE, phone.calls[0]["message"])
 
 
 def make_service():

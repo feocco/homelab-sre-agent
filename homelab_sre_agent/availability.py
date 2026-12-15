@@ -390,7 +390,12 @@ class AvailabilityInvestigator:
             return False
 
     def _notify_unreachable_host(self, alert: AvailabilityAlert, cause: Cause | None, evidence: dict[str, Any]) -> None:
-        """One phone page for every service alert on a host whose probes are all down."""
+        """One phone page for every service alert on a host whose probes are all down.
+
+        The phone tag is the host outage, stored on that episode, so a 4 hour
+        repeat is the same tag homelab-functions already dedupes. Each service
+        tag is recorded on the ledger so its raw fallback does not also page.
+        """
         host = str(evidence.get("host") or alert.host or "")
         title = f"Homelab: {host} unreachable"
         message = host_unreachable_message(alert, cause, evidence) if cause is not None else unavailable_message(alert)
@@ -399,23 +404,29 @@ class AvailabilityInvestigator:
             key = f"host-unreachable:{host}"
             self.state.claim_availability_episode(key, host, self.now_func())
             row = self.state.get_availability_episode(key)
-            notified_at = row["firing_notified_at"] if row is not None else None
-            if notified_at and not self._repage_due(str(notified_at)):
+            if row is not None and _host_page_still_open(row, alert, repage_due=self._repage_due):
                 self._quiet_host_sibling(alert, title, message)
                 return
-            sent = self.phone(title=title, message=message, tag=alert.tag("firing"))
+            new_outage = row is None or _host_outage_is_new(row, alert)
+            tag = None if new_outage else _stored_phone_tag(row)
+            if not tag:
+                tag = availability_tag(f"host-{host}", alert.starts_at, "firing")
+            sent = self.phone(title=title, message=message, tag=tag)
             if not sent:
                 return
             now = self.now_func().isoformat(timespec="seconds")
-            self.state.update_availability_episode(key, firing_notified_at=now)
+            self.state.update_availability_episode(
+                key,
+                firing_notified_at=now,
+                evidence_json=json.dumps({"phone_tag": tag}, sort_keys=True),
+            )
             self.state.update_availability_episode(alert.episode_key, firing_notified_at=now)
+            self._record_service_tag(alert, title, message)
 
     def _quiet_host_sibling(self, alert: AvailabilityAlert, title: str, message: str) -> None:
         """Claim this service's firing tag without a second phone page for the same host."""
-        if self.record_ledger is not None:
-            recorded = self._record_tag(title, message, alert.tag("firing"))
-            if not recorded:
-                return
+        if not self._record_service_tag(alert, title, message):
+            return
         now = self.now_func().isoformat(timespec="seconds")
         self.state.update_availability_episode(
             alert.episode_key,
@@ -423,6 +434,12 @@ class AvailabilityInvestigator:
             resolve_notified_at=now,
             resolve_pending=0,
         )
+
+    def _record_service_tag(self, alert: AvailabilityAlert, title: str, message: str) -> bool:
+        """Claim the service tag. No ledger means there is no raw fallback to claim."""
+        if self.record_ledger is None:
+            return True
+        return self._record_tag(title, message, alert.tag("firing"))
 
     def _cause(self, evidence: dict[str, Any]) -> Cause | None:
         if evidence.get("host_unreachable"):
@@ -445,7 +462,13 @@ class AvailabilityInvestigator:
     def _send_resolve(self, alert: AvailabilityAlert) -> None:
         row = self.state.get_availability_episode(alert.episode_key)
         message = resolve_message(alert, row, self.now_func())
-        title = f"Homelab: {alert.alert_name} cleared" if alert.kind == "disk" else f"Homelab: {alert.service} is back"
+        host = _unreachable_host_name(str(row["cause"]) if row is not None and row["cause"] else "")
+        if host:
+            title = f"Homelab: {host} is back"
+        elif alert.kind == "disk":
+            title = f"Homelab: {alert.alert_name} cleared"
+        else:
+            title = f"Homelab: {alert.service} is back"
         sent = self.phone(title=title, message=message, tag=alert.tag("resolved"))
         if sent:
             self.state.update_availability_episode(
@@ -594,10 +617,9 @@ def resolve_message(alert: AvailabilityAlert, row: Any, now: datetime) -> str:
     cause = ""
     if row is not None and row["cause"]:
         cause = str(row["cause"]).strip()
-    if cause.startswith("host ") and " is unreachable:" in cause:
-        words = cause.split()
-        if len(words) > 1:
-            return f"host {words[1]} is back."
+    host = _unreachable_host_name(cause)
+    if host:
+        return f"host {host} is back."
     if not cause:
         cause = scrub(alert.summary, limit=200)
     if alert.kind == "disk":
@@ -622,7 +644,7 @@ def firing_message(alert: AvailabilityAlert, cause: Cause, evidence: dict[str, A
 
 
 def host_unreachable_message(alert: AvailabilityAlert, cause: Cause, evidence: dict[str, Any]) -> str:
-    lines = [cause.text]
+    lines = [scrub(cause.text, limit=240)]
     evidence_lines = _evidence_lines(evidence)
     if evidence_lines:
         lines.append("Evidence: " + "; ".join(evidence_lines))
@@ -694,6 +716,51 @@ def _first_container(names: tuple[str, ...], inspect_container: Inspector | None
         if inspected.get("status") not in {"absent", "unavailable"}:
             return inspected
     return found
+
+
+def _host_page_still_open(row: Any, alert: AvailabilityAlert, *, repage_due: Callable[[str], bool]) -> bool:
+    """The host was paged for this outage, and the 4 hour repeat is not due yet."""
+    notified_at = row["firing_notified_at"]
+    if not notified_at:
+        return False
+    if _host_outage_is_new(row, alert):
+        return False
+    return not repage_due(str(notified_at))
+
+
+def _host_outage_is_new(row: Any, alert: AvailabilityAlert) -> bool:
+    """A startsAt after the last page is a new outage. A Grafana repeat keeps the old startsAt."""
+    notified_at = row["firing_notified_at"] if row is not None else None
+    if not notified_at:
+        return False
+    started = _parse_time(alert.starts_at)
+    notified = _parse_time(str(notified_at))
+    return started is not None and notified is not None and started > notified
+
+
+def _stored_phone_tag(row: Any) -> str | None:
+    raw = row["evidence_json"] if row is not None else None
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        evidence = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(evidence, dict):
+        return None
+    tag = evidence.get("phone_tag")
+    if isinstance(tag, str) and tag.startswith("avail-") and tag.endswith("-firing"):
+        return tag
+    return None
+
+
+def _unreachable_host_name(cause: str) -> str | None:
+    if not cause.startswith("host ") or " is unreachable:" not in cause:
+        return None
+    words = cause.split()
+    if len(words) < 2 or not SERVICE_RE.fullmatch(words[1]):
+        return None
+    return words[1]
 
 
 def _probe_expr(metric: str, service: str, host: str | None) -> str:
