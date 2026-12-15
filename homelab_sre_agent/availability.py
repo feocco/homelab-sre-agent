@@ -61,6 +61,7 @@ KIND_BY_RULE = {
 ROOT_DISK_FILTER = '{mountpoint=~"/|/System/Volumes/Data"}'
 DEPLOY_WINDOW = timedelta(minutes=45)
 REPAGE_AFTER = timedelta(hours=3, minutes=45)
+HOST_OUTAGE_GRACE = timedelta(minutes=15)
 DEPLOY_RESTART_QUIET = timedelta(minutes=15)
 
 
@@ -409,8 +410,11 @@ class AvailabilityInvestigator:
                 return
             new_outage = row is None or _host_outage_is_new(row, alert)
             tag = None if new_outage else _stored_phone_tag(row)
+            anchor = None if new_outage else _stored_anchor(row)
             if not tag:
                 tag = availability_tag(f"host-{host}", alert.starts_at, "firing")
+            if not anchor:
+                anchor = alert.starts_at
             sent = self.phone(title=title, message=message, tag=tag)
             if not sent:
                 return
@@ -418,7 +422,7 @@ class AvailabilityInvestigator:
             self.state.update_availability_episode(
                 key,
                 firing_notified_at=now,
-                evidence_json=json.dumps({"phone_tag": tag}, sort_keys=True),
+                evidence_json=json.dumps({"anchor": anchor, "phone_tag": tag}, sort_keys=True),
             )
             self.state.update_availability_episode(alert.episode_key, firing_notified_at=now)
             self._record_service_tag(alert, title, message)
@@ -729,28 +733,44 @@ def _host_page_still_open(row: Any, alert: AvailabilityAlert, *, repage_due: Cal
 
 
 def _host_outage_is_new(row: Any, alert: AvailabilityAlert) -> bool:
-    """A startsAt after the last page is a new outage. A Grafana repeat keeps the old startsAt."""
+    """A start more than 15 minutes after this outage's first start is a new outage.
+
+    Grafana can fire series from one host a minute apart. A repeat keeps the original startsAt.
+    """
     notified_at = row["firing_notified_at"] if row is not None else None
     if not notified_at:
         return False
     started = _parse_time(alert.starts_at)
-    notified = _parse_time(str(notified_at))
-    return started is not None and notified is not None and started > notified
+    anchor = _parse_time(_stored_anchor(row) or "")
+    if anchor is None:
+        anchor = _parse_time(str(notified_at))
+    if started is None or anchor is None:
+        return False
+    return started > anchor + HOST_OUTAGE_GRACE
 
 
-def _stored_phone_tag(row: Any) -> str | None:
+def _host_episode_evidence(row: Any) -> dict[str, Any]:
     raw = row["evidence_json"] if row is not None else None
     if not isinstance(raw, str) or not raw:
-        return None
+        return {}
     try:
         evidence = json.loads(raw)
     except json.JSONDecodeError:
-        return None
-    if not isinstance(evidence, dict):
-        return None
-    tag = evidence.get("phone_tag")
+        return {}
+    return evidence if isinstance(evidence, dict) else {}
+
+
+def _stored_phone_tag(row: Any) -> str | None:
+    tag = _host_episode_evidence(row).get("phone_tag")
     if isinstance(tag, str) and tag.startswith("avail-") and tag.endswith("-firing"):
         return tag
+    return None
+
+
+def _stored_anchor(row: Any) -> str | None:
+    anchor = _host_episode_evidence(row).get("anchor")
+    if isinstance(anchor, str) and _parse_time(anchor) is not None:
+        return anchor
     return None
 
 

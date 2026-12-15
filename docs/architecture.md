@@ -43,8 +43,8 @@ shows the list; `/incidents/family` shows the trail.
   container's start time, restart count and the deploy runs near it; OOM does
   the same; root disk high reads Prometheus filesystem usage and, on the local
   host, Docker's `/system/df`. One unreachable remote host is one phone page.
-  A repeat of that outage keeps the same phone tag. A later outage, with a new
-  start time, pages again.
+  A repeat of that outage keeps the same phone tag. Alerts that start within
+  15 minutes of that outage stay on the same page. A later outage pages again.
   The cause comes from the incident worker, then a configured model, then a
   rule over the evidence. A host that is unreachable skips the worker and the
   model. It never restarts a container, prunes anything or starts a deploy. If

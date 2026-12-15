@@ -1079,6 +1079,46 @@ class HostUnreachableTests(TestCase):
         self.assertIn("not on this host", phone.calls[0]["message"])
         self.assertEqual(inspected, ["plant-monitor"])
 
+    def test_alerts_a_minute_apart_in_one_outage_page_once(self) -> None:
+        clock = [datetime(2026, 12, 15, 13, 24, 5, tzinfo=UTC)]
+        phone, ledger = RecordingPhone(), RecordingPhone()
+        agent, _state = investigator(
+            phone,
+            record_ledger=ledger,
+            query_prometheus=nas_down_query,
+            ask_worker=worker_says_not_on_this_host,
+            ask_model=lambda _evidence: None,
+            now_func=lambda: clock[0],
+        )
+        self.addCleanup(agent._tmp.cleanup)  # type: ignore[attr-defined]
+        agent.handle(
+            host_alert(
+                service="pi-hole",
+                host=NAS_HOST,
+                fingerprint="a1b2c3d4e5f60718",
+                starts="2026-12-15T13:24:00Z",
+            ),
+            background=False,
+        )
+        clock[0] = datetime(2026, 12, 15, 13, 25, 5, tzinfo=UTC)
+        agent.handle(
+            host_alert(
+                service="portainer",
+                host=NAS_HOST,
+                fingerprint="b2c3d4e5f6071829",
+                starts="2026-12-15T13:25:00Z",
+            ),
+            background=False,
+        )
+
+        self.assertEqual(len(phone.calls), 1)
+        self.assertEqual(phone.calls[0]["tag"], availability_tag(f"host-{NAS_HOST}", "2026-12-15T13:24:00Z", "firing"))
+        self.assertEqual(
+            ledger.calls[-1]["tag"],
+            availability_tag("b2c3d4e5f6071829", "2026-12-15T13:25:00Z", "firing"),
+        )
+        self.assertNotIn(phone.calls[0]["tag"], {call["tag"] for call in ledger.calls})
+
     def test_a_later_outage_of_the_same_host_pages_again(self) -> None:
         clock = [datetime(2026, 12, 15, 13, 20, tzinfo=UTC)]
         phone = RecordingPhone()
