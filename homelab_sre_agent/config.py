@@ -38,6 +38,7 @@ class Config:
     suppressions_path: Path | None = None
     prometheus_url: str = "http://host.docker.internal:9090"
     functions_token: str | None = None
+    local_host: str = "macmini"
 
     @classmethod
     def from_env(cls) -> Config:
@@ -74,6 +75,7 @@ class Config:
             suppressions_path=Path(os.environ.get("SRE_SUPPRESSIONS_PATH", "/app/config/suppressions.yaml")),
             prometheus_url=os.environ.get("PROMETHEUS_URL", "http://host.docker.internal:9090").rstrip("/"),
             functions_token=optional(os.environ.get("HOMELAB_FUNCTIONS_TOKEN")),
+            local_host=(os.environ.get("SRE_LOCAL_HOST") or "macmini").strip() or "macmini",
         )
 
 

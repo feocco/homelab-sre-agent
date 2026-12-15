@@ -170,6 +170,7 @@ def availability_investigator(
         ),
         ask_model=lambda evidence: ask_model_cause(evidence, timeout=config.http_timeout_seconds),
         phone=phone,
+        local_host=config.local_host,
     )
 
 
