@@ -22,6 +22,7 @@ from homelab_sre_agent.availability import (
     ask_worker_cause,
     availability_tag,
     claim_ledger,
+    parse_grafana_webhook,
 )
 from homelab_sre_agent.config import Config
 from homelab_sre_agent.docker_logs import DockerLogCollector
@@ -126,6 +127,48 @@ class AvailabilityTests(TestCase):
         self.assertEqual(
             availability_tag(FINGERPRINT, STARTS, "resolved"),
             "avail-abc123def456-20261211T012100Z-resolved",
+        )
+
+    def test_same_instant_in_offset_and_utc_share_tag_and_episode_key(self) -> None:
+        offset = "2026-12-26T22:49:20-05:00"
+        utc = "2026-12-27T03:49:20Z"
+        expected = "avail-abc123def456-20261227T034920Z-firing"
+        self.assertEqual(availability_tag(FINGERPRINT, offset, "firing"), expected)
+        self.assertEqual(availability_tag(FINGERPRINT, utc, "firing"), expected)
+        offset_alert = parse_grafana_webhook(
+            {
+                "status": "firing",
+                "alerts": [
+                    {
+                        "fingerprint": FINGERPRINT,
+                        "startsAt": offset,
+                        "labels": {"service": "hass-janitor"},
+                        "annotations": {},
+                    }
+                ],
+            }
+        )[0]
+        utc_alert = parse_grafana_webhook(
+            {
+                "status": "firing",
+                "alerts": [
+                    {
+                        "fingerprint": FINGERPRINT,
+                        "startsAt": utc,
+                        "labels": {"service": "hass-janitor"},
+                        "annotations": {},
+                    }
+                ],
+            }
+        )[0]
+        self.assertEqual(offset_alert.episode_key, utc_alert.episode_key)
+        self.assertEqual(offset_alert.tag("firing"), expected)
+        self.assertEqual(utc_alert.tag("firing"), expected)
+
+    def test_unparseable_starts_at_keeps_the_legacy_tag_token(self) -> None:
+        self.assertEqual(
+            availability_tag(FINGERPRINT, "not-a-time", "firing"),
+            "avail-abc123def456-TT-firing",
         )
 
     def test_every_source_failing_sends_one_unavailable_notification(self) -> None:
