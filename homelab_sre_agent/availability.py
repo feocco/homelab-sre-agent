@@ -19,7 +19,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
@@ -122,9 +122,32 @@ class AvailabilityAlert:
 def availability_tag(fingerprint: str, starts_at: str, status: str) -> str:
     """Stable phone tag. Keep this in sync with homelab-functions availability_tag."""
     fp = re.sub(r"[^A-Za-z0-9]", "", fingerprint)[:32] or "unknown"
-    starts = re.sub(r"[^0-9TZ]", "", re.sub(r"\.\d+", "", starts_at.upper()))[:20] or "unknown"
+    starts = _utc_starts_token(starts_at)
     kind = status if status in {"firing", "resolved", "episode"} else "firing"
     return f"avail-{fp}-{starts}-{kind}"
+
+
+def _utc_starts_token(starts_at: str) -> str:
+    """UTC compact token for a parseable instant. Unparseable values keep the old token."""
+    parsed = _parse_instant(starts_at)
+    if parsed is None:
+        return re.sub(r"[^0-9TZ]", "", re.sub(r"\.\d+", "", starts_at.upper()))[:20] or "unknown"
+    return parsed.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _parse_instant(value: str) -> datetime | None:
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed
 
 
 def scrub(value: str, *, limit: int = 180) -> str:
