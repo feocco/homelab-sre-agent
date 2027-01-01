@@ -98,15 +98,19 @@ class IntakeResilienceTests(TestCase):
         except HTTPError as exc:
             self.assertEqual(exc.code, 503)
 
-    def test_github_403_records_the_incident_and_returns_200(self) -> None:
-        service = self.service(ForbiddenLabelsGitHub())
+    def test_label_403_still_files_the_issue_and_returns_200(self) -> None:
+        github = ForbiddenLabelsGitHub()
+        service = self.service(github)
         base_url = self.serve(service)
 
         status, body = self.post(base_url)
 
         self.assertEqual(status, 200)
-        self.assertEqual(body["status"], "recorded")
-        self.assertEqual(body["github_error"], 403)
+        self.assertEqual(body["status"], "created")
+        self.assertEqual(body["issue"]["repo"], "feocco/plant-monitor")
+        self.assertEqual(github.dry_run_actions[-1]["action"], "create_issue")
+        self.assertEqual(github.dry_run_actions[-1]["repo"], "feocco/plant-monitor")
+        self.assertEqual(github.dry_run_actions[-1]["labels"], [])
         count = service.state.connection.execute("SELECT COUNT(*) FROM incident_observations").fetchone()[0]
         self.assertEqual(count, 1)
 
