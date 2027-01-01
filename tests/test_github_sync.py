@@ -144,12 +144,16 @@ class GitHubSyncTests(TestCase):
         self.assertEqual(body["github_error"], 403)
         self.assertEqual(
             body["github_error_detail"],
-            "feocco/pirate-radio: HTTP 403 Resource not accessible by integration",
+            "feocco/pirate-radio: HTTP 403 Resource not accessible by integration; "
+            "likely cause: the homelab-sre GitHub App installation cannot write this repository; "
+            "add the repository to the installation and enable issues there",
         )
         log = "\n".join(captured.output)
         self.assertIn("fingerprint=102366c8d924", log)
         self.assertIn(
-            "GitHub sync failed for feocco/pirate-radio: HTTP 403 Resource not accessible by integration", log
+            "GitHub sync failed for feocco/pirate-radio: HTTP 403 Resource not accessible by integration; "
+            "likely cause: the homelab-sre GitHub App installation cannot write this repository",
+            log,
         )
         self.assertNotIn("GitHub sync failed: HTTP 403", log)
         self.assertEqual(tokens.invalidations, 1)

@@ -270,12 +270,14 @@ class SREService:
                 self.state.fail_issue_claim(fingerprint=state_key, now=now)
             status = getattr(exc, "status", None)
             detail = github_failure_text(exc)
+            cause = github_failure_cause(exc)
             LOGGER.warning(
-                "Recorded incident for %s fingerprint=%s; GitHub sync failed for %s: %s",
+                "Recorded incident for %s fingerprint=%s; GitHub sync failed for %s: %s%s",
                 service.name,
                 incident.fingerprint[:12],
                 service.issue_repo,
                 detail,
+                f"; likely cause: {cause}" if cause else "",
             )
             return {
                 "ok": True,
@@ -284,7 +286,8 @@ class SREService:
                 "lifecycle": lifecycle.state,
                 "issue": None,
                 "github_error": status or type(exc).__name__,
-                "github_error_detail": f"{service.issue_repo}: {detail}",
+                "github_error_detail": f"{service.issue_repo}: {detail}"
+                + (f"; likely cause: {cause}" if cause else ""),
                 "diagnostic": {"path": bundle.path, "reference": bundle.reference},
                 "dry_run": self.config.dry_run,
             }
@@ -653,6 +656,20 @@ class SREService:
             return self.catalog_loader()
         assert self.catalog is not None
         return self.catalog
+
+
+def github_failure_cause(exc: BaseException) -> str:
+    """Name the likely operator action for a refused GitHub write.
+
+    A 403 from an installation token means that repository is outside the
+    installation or issues are disabled there. The agent cannot change either.
+    """
+    if getattr(exc, "status", None) != 403:
+        return ""
+    return (
+        "the homelab-sre GitHub App installation cannot write this repository; "
+        "add the repository to the installation and enable issues there"
+    )
 
 
 def github_failure_text(exc: BaseException) -> str:
